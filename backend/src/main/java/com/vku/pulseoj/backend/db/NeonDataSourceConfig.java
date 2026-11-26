@@ -7,15 +7,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.sql.DataSource;
-import java.io.BufferedReader;
-import java.io.InputStream;
-import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * [TV1] Neon Serverless PostgreSQL HikariCP Connection Pool Manager.
@@ -163,13 +163,21 @@ public class NeonDataSourceConfig {
     }
 
     private static String getEnvValue(Dotenv dotenv, String key) {
-        if (dotenv != null) {
-            String val = dotenv.get(key);
-            if (val != null && !val.isBlank()) return val;
+        String sysProp = System.getProperty(key);
+        if (sysProp != null && !sysProp.isBlank()) {
+            return sysProp;
         }
         String sysEnv = System.getenv(key);
-        if (sysEnv != null && !sysEnv.isBlank()) return sysEnv;
-        return System.getProperty(key);
+        if (sysEnv != null && !sysEnv.isBlank()) {
+            return sysEnv;
+        }
+        if (dotenv != null) {
+            String val = dotenv.get(key);
+            if (val != null && !val.isBlank()) {
+                return val;
+            }
+        }
+        return null;
     }
 
     public static synchronized Connection getConnection() throws SQLException {
@@ -197,6 +205,28 @@ public class NeonDataSourceConfig {
     }
 
     /**
+     * Tests whether a live JDBC connection to Neon PostgreSQL is available and responsive.
+     *
+     * @return true iff not in mock mode and a connection check succeeds
+     */
+    public static boolean testConnection() {
+        if (isMockMode()) {
+            return false;
+        }
+        try (Connection conn = getConnection();
+             Statement stmt = conn.createStatement()) {
+            if (!conn.isValid(3)) {
+                return false;
+            }
+            stmt.execute("SELECT 1");
+            return true;
+        } catch (SQLException e) {
+            logger.warn("Database connection test failed: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    /**
      * Executes the schema.sql script to ensure tables and indexes are created.
      */
     private static void executeSchemaInit() {
@@ -209,17 +239,13 @@ public class NeonDataSourceConfig {
             logger.info("Executing database schema migration from: {}", schemaPath.toAbsolutePath());
             try (Connection conn = dataSource.getConnection();
                  Statement stmt = conn.createStatement()) {
-                String sqlContent = Files.readString(schemaPath);
-                // Split statements by semicolon
-                String[] statements = sqlContent.split(";");
+                String sqlContent = Files.readString(schemaPath, StandardCharsets.UTF_8);
+                List<String> statements = splitSqlStatements(sqlContent);
                 for (String sql : statements) {
-                    String trimmed = sql.trim();
-                    if (!trimmed.isEmpty()) {
-                        try {
-                            stmt.execute(trimmed);
-                        } catch (SQLException ex) {
-                            logger.debug("Schema statement execution note: {}", ex.getMessage());
-                        }
+                    try {
+                        stmt.execute(sql);
+                    } catch (SQLException ex) {
+                        logger.debug("Schema statement execution note: {}", ex.getMessage());
                     }
                 }
                 logger.info("Database schema initialized successfully.");
@@ -229,6 +255,64 @@ public class NeonDataSourceConfig {
         } else {
             logger.info("schema.sql not found at project root. Skipping automatic migration.");
         }
+    }
+
+    /**
+     * Splits SQL text on semicolons while ignoring SQL line comments (--)
+     * and semicolons inside single-quoted string literals (including '' escapes).
+     */
+    private static List<String> splitSqlStatements(String sqlContent) {
+        List<String> statements = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        boolean inSingleQuote = false;
+        int len = sqlContent.length();
+
+        for (int i = 0; i < len; i++) {
+            char c = sqlContent.charAt(i);
+
+            if (inSingleQuote) {
+                current.append(c);
+                if (c == '\'') {
+                    if (i + 1 < len && sqlContent.charAt(i + 1) == '\'') {
+                        current.append('\'');
+                        i++;
+                    } else {
+                        inSingleQuote = false;
+                    }
+                }
+                continue;
+            }
+
+            if (c == '-' && i + 1 < len && sqlContent.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < len && sqlContent.charAt(i) != '\n') {
+                    i++;
+                }
+                if (i < len && sqlContent.charAt(i) == '\n') {
+                    current.append('\n');
+                }
+                continue;
+            }
+
+            if (c == '\'') {
+                inSingleQuote = true;
+                current.append(c);
+            } else if (c == ';') {
+                String trimmed = current.toString().trim();
+                if (!trimmed.isEmpty()) {
+                    statements.add(trimmed);
+                }
+                current.setLength(0);
+            } else {
+                current.append(c);
+            }
+        }
+
+        String trailing = current.toString().trim();
+        if (!trailing.isEmpty()) {
+            statements.add(trailing);
+        }
+        return statements;
     }
 
     public static synchronized void close() {

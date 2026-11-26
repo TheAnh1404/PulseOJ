@@ -9,7 +9,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +23,7 @@ public class ProblemDAO {
 
     private static final Logger logger = LoggerFactory.getLogger(ProblemDAO.class);
 
+    private static final Object MOCK_LOCK = new Object();
     private static final Map<Integer, ProblemDTO> MOCK_PROBLEMS = new ConcurrentHashMap<>();
     private static final Map<String, ProblemDTO> MOCK_PROBLEMS_BY_CODE = new ConcurrentHashMap<>();
     private static final Map<Integer, List<TestCaseDTO>> MOCK_TEST_CASES = new ConcurrentHashMap<>();
@@ -183,20 +183,35 @@ public class ProblemDAO {
     }
 
     public ProblemDTO saveProblem(ProblemDTO problem) throws Exception {
+        if (problem == null || problem.getCode() == null || problem.getCode().isBlank()
+                || problem.getTitle() == null || problem.getTitle().isBlank()) {
+            throw new IllegalArgumentException("Problem code and title must not be empty");
+        }
+
+        String normalizedCode = problem.getCode().trim().toUpperCase();
+        String normalizedTitle = problem.getTitle().trim();
+
         if (NeonDataSourceConfig.isMockMode()) {
-            int id = PROBLEM_ID_GEN.incrementAndGet();
-            problem.setId(id);
-            MOCK_PROBLEMS.put(id, problem);
-            MOCK_PROBLEMS_BY_CODE.put(problem.getCode(), problem);
-            return problem;
+            synchronized (MOCK_LOCK) {
+                if (MOCK_PROBLEMS_BY_CODE.containsKey(normalizedCode)) {
+                    throw new IllegalStateException("Problem code already exists: " + normalizedCode);
+                }
+                int id = PROBLEM_ID_GEN.incrementAndGet();
+                problem.setId(id);
+                problem.setCode(normalizedCode);
+                problem.setTitle(normalizedTitle);
+                MOCK_PROBLEMS.put(id, problem);
+                MOCK_PROBLEMS_BY_CODE.put(normalizedCode, problem);
+                return problem;
+            }
         }
 
         String sql = "INSERT INTO problems (code, title, description, time_limit_ms, memory_limit_mb) " +
                      "VALUES (?, ?, ?, ?, ?) RETURNING id";
         try (Connection conn = NeonDataSourceConfig.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, problem.getCode().trim().toUpperCase());
-            ps.setString(2, problem.getTitle().trim());
+            ps.setString(1, normalizedCode);
+            ps.setString(2, normalizedTitle);
             ps.setString(3, problem.getDescription());
             ps.setInt(4, problem.getTimeLimitMs());
             ps.setInt(5, problem.getMemoryLimitMb());
@@ -204,6 +219,8 @@ public class ProblemDAO {
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
                     problem.setId(rs.getInt("id"));
+                    problem.setCode(normalizedCode);
+                    problem.setTitle(normalizedTitle);
                     return problem;
                 }
             }
@@ -211,12 +228,131 @@ public class ProblemDAO {
         throw new SQLException("Failed to insert problem");
     }
 
+    /**
+     * Updates an existing problem's metadata in DB and Mock stores.
+     */
+    public ProblemDTO updateProblem(ProblemDTO problem) throws Exception {
+        if (problem == null || problem.getId() == null || problem.getId() <= 0) {
+            throw new IllegalArgumentException("Problem id must be valid");
+        }
+        if (problem.getCode() == null || problem.getCode().isBlank()
+                || problem.getTitle() == null || problem.getTitle().isBlank()) {
+            throw new IllegalArgumentException("Problem code and title must not be empty");
+        }
+
+        String normalizedCode = problem.getCode().trim().toUpperCase();
+        String normalizedTitle = problem.getTitle().trim();
+
+        if (NeonDataSourceConfig.isMockMode()) {
+            synchronized (MOCK_LOCK) {
+                ProblemDTO existing = MOCK_PROBLEMS.get(problem.getId());
+                if (existing == null) {
+                    throw new SQLException("Problem not found with id: " + problem.getId());
+                }
+                ProblemDTO conflicting = MOCK_PROBLEMS_BY_CODE.get(normalizedCode);
+                if (conflicting != null && !conflicting.getId().equals(problem.getId())) {
+                    throw new IllegalStateException("Problem code already exists: " + normalizedCode);
+                }
+
+                if (existing.getCode() != null && !existing.getCode().equals(normalizedCode)) {
+                    MOCK_PROBLEMS_BY_CODE.remove(existing.getCode());
+                }
+                existing.setCode(normalizedCode);
+                existing.setTitle(normalizedTitle);
+                existing.setDescription(problem.getDescription());
+                existing.setTimeLimitMs(problem.getTimeLimitMs());
+                existing.setMemoryLimitMb(problem.getMemoryLimitMb());
+
+                MOCK_PROBLEMS.put(existing.getId(), existing);
+                MOCK_PROBLEMS_BY_CODE.put(normalizedCode, existing);
+
+                problem.setCode(normalizedCode);
+                problem.setTitle(normalizedTitle);
+                return problem;
+            }
+        }
+
+        String sql = "UPDATE problems SET code = ?, title = ?, description = ?, time_limit_ms = ?, memory_limit_mb = ? " +
+                     "WHERE id = ?";
+        try (Connection conn = NeonDataSourceConfig.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, normalizedCode);
+            ps.setString(2, normalizedTitle);
+            ps.setString(3, problem.getDescription());
+            ps.setInt(4, problem.getTimeLimitMs());
+            ps.setInt(5, problem.getMemoryLimitMb());
+            ps.setInt(6, problem.getId());
+
+            if (ps.executeUpdate() == 0) {
+                throw new SQLException("Problem not found with id: " + problem.getId());
+            }
+            problem.setCode(normalizedCode);
+            problem.setTitle(normalizedTitle);
+            return problem;
+        }
+    }
+
+    /**
+     * Deletes a problem and its associated test cases in DB and Mock stores.
+     */
+    public boolean deleteProblem(int problemId) throws Exception {
+        if (problemId <= 0) {
+            return false;
+        }
+
+        if (NeonDataSourceConfig.isMockMode()) {
+            synchronized (MOCK_LOCK) {
+                ProblemDTO removed = MOCK_PROBLEMS.remove(problemId);
+                if (removed == null) {
+                    return false;
+                }
+                if (removed.getCode() != null) {
+                    MOCK_PROBLEMS_BY_CODE.remove(removed.getCode());
+                }
+                MOCK_TEST_CASES.remove(problemId);
+                return true;
+            }
+        }
+
+        String deleteTestCasesSql = "DELETE FROM test_cases WHERE problem_id = ?";
+        String deleteProblemSql = "DELETE FROM problems WHERE id = ?";
+        try (Connection conn = NeonDataSourceConfig.getConnection()) {
+            boolean previousAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try (PreparedStatement psTests = conn.prepareStatement(deleteTestCasesSql);
+                 PreparedStatement psProblem = conn.prepareStatement(deleteProblemSql)) {
+                psTests.setInt(1, problemId);
+                psTests.executeUpdate();
+
+                psProblem.setInt(1, problemId);
+                boolean deleted = psProblem.executeUpdate() > 0;
+                conn.commit();
+                return deleted;
+            } catch (Exception ex) {
+                try {
+                    conn.rollback();
+                } catch (SQLException rollbackEx) {
+                    logger.error("Failed to rollback deleteProblem {}: {}", problemId, rollbackEx.getMessage());
+                }
+                throw ex;
+            } finally {
+                try {
+                    conn.setAutoCommit(previousAutoCommit);
+                } catch (SQLException autoCommitEx) {
+                    logger.debug("Could not restore autoCommit: {}", autoCommitEx.getMessage());
+                }
+            }
+        }
+    }
+
     public TestCaseDTO addTestCase(TestCaseDTO testCase) throws Exception {
         if (NeonDataSourceConfig.isMockMode()) {
-            int id = TEST_CASE_ID_GEN.incrementAndGet();
-            testCase.setId(id);
-            MOCK_TEST_CASES.computeIfAbsent(testCase.getProblemId(), k -> new ArrayList<>()).add(testCase);
-            return testCase;
+            synchronized (MOCK_LOCK) {
+                int id = TEST_CASE_ID_GEN.incrementAndGet();
+                testCase.setId(id);
+                MOCK_TEST_CASES.computeIfAbsent(testCase.getProblemId(), k -> new ArrayList<>()).add(testCase);
+                return testCase;
+            }
         }
 
         String sql = "INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_sample) " +
@@ -237,6 +373,87 @@ public class ProblemDAO {
             }
         }
         throw new SQLException("Failed to insert test case");
+    }
+
+    /**
+     * Updates an existing test case in DB and Mock stores.
+     */
+    public TestCaseDTO updateTestCase(TestCaseDTO testCase) throws Exception {
+        if (testCase == null || testCase.getId() == null || testCase.getId() <= 0) {
+            throw new IllegalArgumentException("TestCase id must be valid");
+        }
+
+        if (NeonDataSourceConfig.isMockMode()) {
+            synchronized (MOCK_LOCK) {
+                TestCaseDTO existing = findMockTestCaseById(testCase.getId());
+                if (existing == null) {
+                    throw new SQLException("TestCase not found with id: " + testCase.getId());
+                }
+                existing.setTestOrder(testCase.getTestOrder());
+                existing.setInputData(testCase.getInputData());
+                existing.setExpectedOutput(testCase.getExpectedOutput());
+                existing.setSample(testCase.isSample());
+                testCase.setProblemId(existing.getProblemId());
+                return testCase;
+            }
+        }
+
+        String sql = "UPDATE test_cases SET test_order = ?, input_data = ?, expected_output = ?, is_sample = ? " +
+                     "WHERE id = ? RETURNING problem_id";
+        try (Connection conn = NeonDataSourceConfig.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, testCase.getTestOrder());
+            ps.setString(2, testCase.getInputData());
+            ps.setString(3, testCase.getExpectedOutput());
+            ps.setBoolean(4, testCase.isSample());
+            ps.setInt(5, testCase.getId());
+
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    testCase.setProblemId(rs.getInt("problem_id"));
+                    return testCase;
+                }
+            }
+        }
+        throw new SQLException("TestCase not found with id: " + testCase.getId());
+    }
+
+    /**
+     * Deletes a test case by id in DB and Mock stores.
+     */
+    public boolean deleteTestCase(int testCaseId) throws Exception {
+        if (testCaseId <= 0) {
+            return false;
+        }
+
+        if (NeonDataSourceConfig.isMockMode()) {
+            synchronized (MOCK_LOCK) {
+                for (List<TestCaseDTO> list : MOCK_TEST_CASES.values()) {
+                    if (list.removeIf(tc -> tc.getId() != null && tc.getId() == testCaseId)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        String sql = "DELETE FROM test_cases WHERE id = ?";
+        try (Connection conn = NeonDataSourceConfig.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, testCaseId);
+            return ps.executeUpdate() > 0;
+        }
+    }
+
+    private TestCaseDTO findMockTestCaseById(int testCaseId) {
+        for (List<TestCaseDTO> list : MOCK_TEST_CASES.values()) {
+            for (TestCaseDTO tc : list) {
+                if (tc.getId() != null && tc.getId() == testCaseId) {
+                    return tc;
+                }
+            }
+        }
+        return null;
     }
 
     private ProblemDTO shallowCopy(ProblemDTO orig) {
