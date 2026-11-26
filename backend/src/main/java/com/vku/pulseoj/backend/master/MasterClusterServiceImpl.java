@@ -34,6 +34,25 @@ public class MasterClusterServiceImpl extends UnicastRemoteObject implements IMa
         this.dispatcher = dispatcher;
         this.submissionDAO = submissionDAO;
         this.masterSubmissionService = masterSubmissionService;
+        this.dispatcher.setSubmissionAbortListener(this::handleAbortedSubmission);
+    }
+
+    private void handleAbortedSubmission(SubmissionDTO aborted) {
+        if (aborted == null || aborted.getId() == null) {
+            return;
+        }
+        IClientCallbackService callback = masterSubmissionService.getCallbackForSubmission(aborted.getId());
+        if (callback != null) {
+            try {
+                callback.onSubmissionFinalVerdict(aborted);
+            } catch (RemoteException re) {
+                logger.warn("Failed to notify client of aborted submission #{}: {}", aborted.getId(), re.getMessage());
+            } catch (Exception e) {
+                logger.warn("Unexpected error notifying client of aborted submission #{}: {}", aborted.getId(), e.getMessage());
+            } finally {
+                masterSubmissionService.removeSubmissionCallback(aborted.getId());
+            }
+        }
     }
 
     public void setUiListener(MasterUiListener listener) {
@@ -68,8 +87,13 @@ public class MasterClusterServiceImpl extends UnicastRemoteObject implements IMa
         if (callback != null) {
             try {
                 callback.onTestProgress(result);
+            } catch (RemoteException re) {
+                logger.warn("Client callback unreachable while reporting test progress for submission #{} (test {}/{}): {}. Removing dead submission callback.",
+                        result.getSubmissionId(), result.getCurrentTestIndex(), result.getTotalTests(), re.getMessage());
+                masterSubmissionService.removeSubmissionCallback(result.getSubmissionId());
             } catch (Exception e) {
-                logger.warn("Failed to push test progress to client: {}", e.getMessage());
+                logger.warn("Failed to push test progress for submission #{} to client: {}",
+                        result.getSubmissionId(), e.getMessage());
             }
         }
     }

@@ -129,4 +129,32 @@ public class MasterSubmissionServiceImpl extends UnicastRemoteObject implements 
     public void removeClientCallback(int contestantId) {
         clientCallbacks.remove(contestantId);
     }
+
+    /**
+     * Broadcasts a system announcement to all connected contestant callbacks,
+     * cleaning up unreachable client stubs on RemoteException.
+     */
+    public int broadcastSystemAnnouncement(String message) {
+        if (message == null || message.isBlank()) {
+            return 0;
+        }
+        int notifiedCount = 0;
+        for (Map.Entry<Integer, IClientCallbackService> entry : clientCallbacks.entrySet()) {
+            Integer contestantId = entry.getKey();
+            IClientCallbackService callback = entry.getValue();
+            try {
+                callback.onSystemBroadcast(message);
+                notifiedCount++;
+            } catch (RemoteException re) {
+                logger.info("Client stub for contestant #{} is unreachable during announcement broadcast. Removing dead callback: {}",
+                        contestantId, re.getMessage());
+                clientCallbacks.remove(contestantId, callback);
+            } catch (Exception e) {
+                logger.warn("Error broadcasting system announcement to contestant #{}: {}",
+                        contestantId, e.getMessage());
+            }
+        }
+        logger.info("Broadcasted system announcement to {} connected client(s).", notifiedCount);
+        return notifiedCount;
+    }
 }

@@ -20,6 +20,7 @@ import org.slf4j.LoggerFactory;
 
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
+import java.rmi.server.UnicastRemoteObject;
 import java.util.List;
 
 /**
@@ -111,7 +112,27 @@ public class MasterBackendController {
                 rmiRegistry.unbind(IMasterSubmissionService.SERVICE_NAME);
                 rmiRegistry.unbind(IMasterClusterService.SERVICE_NAME);
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            logger.debug("Error unbinding RMI services during stop: {}", e.getMessage());
+        }
+
+        if (masterSubmissionService != null) {
+            try {
+                UnicastRemoteObject.unexportObject(masterSubmissionService, true);
+            } catch (Exception e) {
+                logger.debug("Error unexporting masterSubmissionService: {}", e.getMessage());
+            }
+            masterSubmissionService = null;
+        }
+
+        if (masterClusterService != null) {
+            try {
+                UnicastRemoteObject.unexportObject(masterClusterService, true);
+            } catch (Exception e) {
+                logger.debug("Error unexporting masterClusterService: {}", e.getMessage());
+            }
+            masterClusterService = null;
+        }
 
         NeonDataSourceConfig.close();
         isRunning = false;
@@ -122,12 +143,28 @@ public class MasterBackendController {
     // Delegated Data Access Methods for UI (TV1)
     // =========================================================================
 
+    public boolean isMockDbMode() {
+        return NeonDataSourceConfig.isMockMode();
+    }
+
+    public boolean testDbConnection() {
+        return NeonDataSourceConfig.testConnection();
+    }
+
     public List<ContestantDTO> getAllContestants() {
         return contestantDAO.getAllContestants();
     }
 
     public ContestantDTO createContestant(String username, String password, String fullName) throws Exception {
         return contestantDAO.createContestant(username, password, fullName);
+    }
+
+    public boolean resetContestantPassword(int contestantId, String newRawPassword) {
+        return contestantDAO.resetPassword(contestantId, newRawPassword);
+    }
+
+    public List<ContestantAccountDAO.BatchCreatedContestant> createContestantsBatch(List<String[]> usernameAndFullNames) throws Exception {
+        return contestantDAO.createContestantsBatch(usernameAndFullNames);
     }
 
     public boolean setContestantLock(int contestantId, boolean locked) {
@@ -146,8 +183,31 @@ public class MasterBackendController {
         return problemDAO.saveProblem(problem);
     }
 
+    public ProblemDTO updateProblem(ProblemDTO problem) throws Exception {
+        return problemDAO.updateProblem(problem);
+    }
+
+    public boolean deleteProblem(int problemId) throws Exception {
+        return problemDAO.deleteProblem(problemId);
+    }
+
     public TestCaseDTO addTestCase(TestCaseDTO testCase) throws Exception {
         return problemDAO.addTestCase(testCase);
+    }
+
+    public TestCaseDTO updateTestCase(TestCaseDTO testCase) throws Exception {
+        return problemDAO.updateTestCase(testCase);
+    }
+
+    public boolean deleteTestCase(int testCaseId) throws Exception {
+        return problemDAO.deleteTestCase(testCaseId);
+    }
+
+    public int broadcastSystemAnnouncement(String message) {
+        if (masterSubmissionService == null) {
+            return 0;
+        }
+        return masterSubmissionService.broadcastSystemAnnouncement(message);
     }
 
     public List<TestCaseDTO> getTestCases(int problemId, boolean includeHidden) {

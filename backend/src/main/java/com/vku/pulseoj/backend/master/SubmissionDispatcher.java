@@ -14,9 +14,9 @@ import org.slf4j.LoggerFactory;
 import java.rmi.RemoteException;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.BlockingDeque;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -27,7 +27,11 @@ public class SubmissionDispatcher implements Runnable {
 
     private static final Logger logger = LoggerFactory.getLogger(SubmissionDispatcher.class);
 
-    private final BlockingQueue<SubmissionDTO> queue = new LinkedBlockingQueue<>();
+    public interface SubmissionAbortListener {
+        void onSubmissionAborted(SubmissionDTO abortedSubmission);
+    }
+
+    private final BlockingDeque<SubmissionDTO> queue = new LinkedBlockingDeque<>();
     private final Map<String, WorkerSession> activeWorkers = new ConcurrentHashMap<>();
     private final Map<Integer, SubmissionDTO> inFlightTasks = new ConcurrentHashMap<>();
     private final Map<Integer, String> taskToWorkerMap = new ConcurrentHashMap<>();
@@ -36,6 +40,7 @@ public class SubmissionDispatcher implements Runnable {
     private final ProblemDAO problemDAO;
     private final SubmissionDAO submissionDAO;
     private MasterUiListener uiListener;
+    private volatile SubmissionAbortListener abortListener;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private Thread dispatcherThread;
@@ -47,6 +52,10 @@ public class SubmissionDispatcher implements Runnable {
 
     public void setUiListener(MasterUiListener listener) {
         this.uiListener = listener;
+    }
+
+    public void setSubmissionAbortListener(SubmissionAbortListener listener) {
+        this.abortListener = listener;
     }
 
     public synchronized void start() {
@@ -136,6 +145,17 @@ public class SubmissionDispatcher implements Runnable {
     }
 
     /**
+     * Updates worker CPU load and free RAM metrics from UDP telemetry.
+     */
+    public void updateWorkerMetrics(String workerId, double cpuLoad, long freeRamMb) {
+        WorkerSession session = activeWorkers.get(workerId);
+        if (session != null) {
+            session.cpuLoad = cpuLoad;
+            session.freeRamMb = freeRamMb;
+        }
+    }
+
+    /**
      * Fault-tolerance: Recovers tasks currently handled by a crashed/dead worker.
      * Prevents poison pill tasks by limiting retries to 3 attempts.
      */
@@ -160,12 +180,15 @@ public class SubmissionDispatcher implements Runnable {
                             uiListener.onSubmissionCompleted(task);
                             uiListener.onServerLog("FAILOVER: Submission #" + submissionId + " aborted (exceeded max retries)");
                         }
+                        if (abortListener != null) {
+                            abortListener.onSubmissionAborted(task);
+                        }
                     } else {
                         logger.warn("FAILOVER TRIGGERED: Re-enqueuing in-flight submission #{} from crashed worker [{}] (attempt {})",
                                 submissionId, workerId, retries);
                         task.setVerdict(Verdict.PENDING);
                         task.setWorkerId(null);
-                        queue.offer(task);
+                        queue.offerFirst(task);
                         if (uiListener != null) {
                             uiListener.onServerLog("FAILOVER: Re-queued submission #" + submissionId + " (Worker " + workerId + " died, retry " + retries + "/3)");
                         }
@@ -191,16 +214,16 @@ public class SubmissionDispatcher implements Runnable {
     }
 
     /**
-     * Selects an IDLE worker with the lowest CPU load.
+     * Selects an IDLE worker with the lowest CPU load, breaking ties by highest free RAM.
      */
     public WorkerSession pickBestIdleWorker() {
         WorkerSession best = null;
-        double minCpu = Double.MAX_VALUE;
         for (WorkerSession worker : activeWorkers.values()) {
             if (worker.status == WorkerStatus.IDLE) {
-                if (best == null || worker.cpuLoad < minCpu) {
+                if (best == null
+                        || Double.compare(worker.cpuLoad, best.cpuLoad) < 0
+                        || (Double.compare(worker.cpuLoad, best.cpuLoad) == 0 && worker.freeRamMb > best.freeRamMb)) {
                     best = worker;
-                    minCpu = worker.cpuLoad;
                 }
             }
         }
@@ -279,6 +302,7 @@ public class SubmissionDispatcher implements Runnable {
         public volatile WorkerStatus status = WorkerStatus.IDLE;
         public volatile Integer currentSubmissionId = null;
         public volatile double cpuLoad = 0.0;
+        public volatile long freeRamMb = 0L;
 
         public WorkerSession(String workerId, String host, int port, IJudgeWorkerService stub) {
             this.workerId = workerId;

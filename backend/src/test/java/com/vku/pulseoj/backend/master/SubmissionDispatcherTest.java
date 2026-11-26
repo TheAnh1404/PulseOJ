@@ -14,9 +14,11 @@ import org.junit.jupiter.api.Test;
 
 import java.rmi.RemoteException;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -128,6 +130,110 @@ public class SubmissionDispatcherTest {
         // After 4th crash (> 3 retries), poisonSub must have Verdict.RE and not be in queue
         assertEquals(Verdict.RE, poisonSub.getVerdict(), "Should abort poison pill submission with Verdict.RE");
         assertTrue(poisonSub.getCompilerOutput().contains("repeatedly crashed worker nodes"));
+    }
+
+    @Test
+    public void testWorkerSelectionTieBreakerByHighestFreeRam() {
+        MockWorker workerLowRam = new MockWorker("worker-low-ram");
+        MockWorker workerHighRam = new MockWorker("worker-high-ram");
+
+        dispatcher.registerWorker("worker-low-ram", "192.168.1.10", 1099, workerLowRam);
+        dispatcher.registerWorker("worker-high-ram", "192.168.1.11", 1099, workerHighRam);
+
+        dispatcher.updateWorkerMetrics("worker-low-ram", 25.0, 2048L);
+        dispatcher.updateWorkerMetrics("worker-high-ram", 25.0, 8192L);
+
+        SubmissionDispatcher.WorkerSession best = dispatcher.pickBestIdleWorker();
+        assertNotNull(best);
+        assertEquals("worker-high-ram", best.workerId, "Should break equal CPU tie using highest free RAM");
+
+        // Lower CPU load still takes precedence over higher free RAM
+        MockWorker workerLowCpu = new MockWorker("worker-low-cpu");
+        dispatcher.registerWorker("worker-low-cpu", "192.168.1.12", 1099, workerLowCpu);
+        dispatcher.updateWorkerMetrics("worker-low-cpu", 10.0, 512L);
+
+        best = dispatcher.pickBestIdleWorker();
+        assertNotNull(best);
+        assertEquals("worker-low-cpu", best.workerId, "Lower CPU should take precedence over higher free RAM");
+    }
+
+    @Test
+    public void testAutoFailoverPrioritizesRecoveredSubmissionAtFrontOfQueue() throws Exception {
+        MockWorker crashingWorker = new MockWorker("worker-crash");
+        dispatcher.registerWorker("worker-crash", "127.0.0.1", 1099, crashingWorker);
+
+        SubmissionDTO recoveredSub = new SubmissionDTO(2002, 1, "student01", 1, "TWO_SUM", Language.JAVA, "class Main {}");
+        SubmissionDTO newerSub = new SubmissionDTO(2003, 1, "student02", 1, "TWO_SUM", Language.JAVA, "class Main {}");
+
+        // Enqueue a newer submission first
+        dispatcher.enqueueSubmission(newerSub);
+
+        // Emulate recoveredSub currently in flight on worker-crash
+        var inFlightField = SubmissionDispatcher.class.getDeclaredField("inFlightTasks");
+        inFlightField.setAccessible(true);
+        ((java.util.Map<Integer, SubmissionDTO>) inFlightField.get(dispatcher)).put(recoveredSub.getId(), recoveredSub);
+
+        var taskWorkerField = SubmissionDispatcher.class.getDeclaredField("taskToWorkerMap");
+        taskWorkerField.setAccessible(true);
+        ((java.util.Map<Integer, String>) taskWorkerField.get(dispatcher)).put(recoveredSub.getId(), "worker-crash");
+
+        // Trigger worker crash -> recoveredSub should be re-enqueued at the FRONT via offerFirst
+        dispatcher.updateWorkerStatus("worker-crash", WorkerStatus.OFFLINE);
+        assertEquals(2, dispatcher.getQueueSize());
+
+        List<Integer> dispatchedOrder = new CopyOnWriteArrayList<>();
+        CountDownLatch latch = new CountDownLatch(2);
+        MockWorker backupWorker = new MockWorker("worker-backup") {
+            @Override
+            public void submitJob(SubmissionDTO submission, ProblemDTO problem, List<TestCaseDTO> testCases) throws RemoteException {
+                super.submitJob(submission, problem, testCases);
+                dispatchedOrder.add(submission.getId());
+                dispatcher.onTaskCompleted(submission.getId(), workerId);
+                latch.countDown();
+            }
+        };
+        dispatcher.registerWorker("worker-backup", "127.0.0.1", 1100, backupWorker);
+        dispatcher.start();
+
+        assertTrue(latch.await(3, TimeUnit.SECONDS), "Backup worker should receive both queued jobs");
+        dispatcher.stop();
+
+        assertEquals(List.of(2002, 2003), dispatchedOrder,
+                "Recovered submission should be dispatched ahead of newer queued submission");
+    }
+
+    @Test
+    public void testSubmissionAbortListenerInvokedOnPoisonPill() throws Exception {
+        MockWorker worker = new MockWorker("worker-fragile");
+        dispatcher.registerWorker("worker-fragile", "127.0.0.1", 1099, worker);
+
+        AtomicInteger abortCount = new AtomicInteger(0);
+        AtomicReference<SubmissionDTO> abortedRef = new AtomicReference<>();
+        dispatcher.setSubmissionAbortListener(aborted -> {
+            abortCount.incrementAndGet();
+            abortedRef.set(aborted);
+        });
+
+        SubmissionDTO poisonSub = new SubmissionDTO(3004, 1, "student01", 1, "TWO_SUM", Language.JAVA, "poison_code");
+        var inFlightField = SubmissionDispatcher.class.getDeclaredField("inFlightTasks");
+        inFlightField.setAccessible(true);
+        var taskWorkerField = SubmissionDispatcher.class.getDeclaredField("taskToWorkerMap");
+        taskWorkerField.setAccessible(true);
+
+        for (int i = 1; i <= 4; i++) {
+            dispatcher.getActiveWorkers().get("worker-fragile").status = WorkerStatus.BUSY;
+            ((java.util.Map<Integer, SubmissionDTO>) inFlightField.get(dispatcher)).put(poisonSub.getId(), poisonSub);
+            ((java.util.Map<Integer, String>) taskWorkerField.get(dispatcher)).put(poisonSub.getId(), "worker-fragile");
+            dispatcher.handleWorkerDown("worker-fragile");
+            if (i <= 3) {
+                assertEquals(0, abortCount.get(), "Abort listener must not fire before exceeding 3 retries");
+            }
+        }
+
+        assertEquals(1, abortCount.get(), "Abort listener should be invoked once when retries exceed 3");
+        assertNotNull(abortedRef.get());
+        assertEquals(3004, abortedRef.get().getId());
+        assertEquals(Verdict.RE, abortedRef.get().getVerdict());
     }
 
     private static class MockWorker implements IJudgeWorkerService {
