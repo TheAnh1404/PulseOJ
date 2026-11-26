@@ -2,6 +2,7 @@ package com.vku.pulseoj.frontend;
 
 import com.formdev.flatlaf.FlatLightLaf;
 import com.vku.pulseoj.backend.master.MasterBackendController;
+import com.vku.pulseoj.common.util.NetworkUtils;
 import com.vku.pulseoj.frontend.ui.master.MasterMainFrame;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -22,6 +23,9 @@ public class MasterAppLauncher {
     private static final Logger logger = LoggerFactory.getLogger(MasterAppLauncher.class);
 
     public static void main(String[] args) {
+        // Rule 3: Automatically configure actual LAN IPv4 to avoid 127.0.0.1 loopback error
+        NetworkUtils.configureRmiHostname();
+
         // 1. Initialize Modern FlatLightLaf Theme
         try {
             FlatLightLaf.setup();

@@ -26,6 +26,7 @@ import java.awt.Color;
 import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.Font;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
@@ -47,10 +48,15 @@ public class ProblemManagementPanel extends JPanel {
     private final JLabel lblProblemDetails = new JLabel("Chọn một đề bài từ danh sách bên trái để xem chi tiết");
 
     private final JButton btnNewProblem = new JButton("+ Tạo Đề Bài Mới");
+    private final JButton btnEditProblem = new JButton("Sửa Đề Bài");
+    private final JButton btnDeleteProblem = new JButton("Xóa Đề Bài");
     private final JButton btnAddTestCase = new JButton("+ Thêm Test Case");
+    private final JButton btnEditTestCase = new JButton("Sửa Test");
+    private final JButton btnDeleteTestCase = new JButton("Xóa Test");
     private final JButton btnRefresh = new JButton("► Làm Mới");
 
     private ProblemDTO currentSelectedProblem;
+    private List<TestCaseDTO> currentTestCases = new ArrayList<>();
 
     public ProblemManagementPanel(MasterBackendController controller) {
         this.controller = controller;
@@ -110,6 +116,7 @@ public class ProblemManagementPanel extends JPanel {
             public boolean isCellEditable(int r, int c) { return false; }
         };
         testCasesTable = new JTable(testCasesModel);
+        testCasesTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         testCasesTable.setRowHeight(28);
 
         // Test Case Type Renderer
@@ -148,21 +155,41 @@ public class ProblemManagementPanel extends JPanel {
         add(mainSplit, BorderLayout.CENTER);
 
         // 3. Bottom Toolbar
-        JPanel bottomBar = new JPanel(new MigLayout("insets 8 4 4 4, gap 10"));
+        JPanel bottomBar = new JPanel(new MigLayout("insets 8 4 4 4, gap 8, fillx", "[][][]16[][][]push[]", "[]"));
 
         btnNewProblem.setBackground(new Color(37, 99, 235));
         btnNewProblem.setForeground(Color.WHITE);
         btnNewProblem.setFont(new Font("Segoe UI", Font.BOLD, 12));
 
+        btnEditProblem.setBackground(new Color(217, 119, 6));
+        btnEditProblem.setForeground(Color.WHITE);
+        btnEditProblem.setFont(new Font("Segoe UI", Font.BOLD, 12));
+
+        btnDeleteProblem.setBackground(new Color(220, 38, 38));
+        btnDeleteProblem.setForeground(Color.WHITE);
+        btnDeleteProblem.setFont(new Font("Segoe UI", Font.BOLD, 12));
+
         btnAddTestCase.setBackground(new Color(5, 150, 105));
         btnAddTestCase.setForeground(Color.WHITE);
         btnAddTestCase.setFont(new Font("Segoe UI", Font.BOLD, 12));
+
+        btnEditTestCase.setBackground(new Color(14, 116, 144));
+        btnEditTestCase.setForeground(Color.WHITE);
+        btnEditTestCase.setFont(new Font("Segoe UI", Font.BOLD, 12));
+
+        btnDeleteTestCase.setBackground(new Color(185, 28, 28));
+        btnDeleteTestCase.setForeground(Color.WHITE);
+        btnDeleteTestCase.setFont(new Font("Segoe UI", Font.BOLD, 12));
 
         btnRefresh.setBackground(new Color(241, 245, 249));
         btnRefresh.setForeground(new Color(51, 65, 85));
 
         bottomBar.add(btnNewProblem);
+        bottomBar.add(btnEditProblem);
+        bottomBar.add(btnDeleteProblem);
         bottomBar.add(btnAddTestCase);
+        bottomBar.add(btnEditTestCase);
+        bottomBar.add(btnDeleteTestCase);
         bottomBar.add(btnRefresh);
         add(bottomBar, BorderLayout.SOUTH);
 
@@ -174,7 +201,11 @@ public class ProblemManagementPanel extends JPanel {
         });
 
         btnNewProblem.addActionListener(e -> showCreateProblemDialog());
+        btnEditProblem.addActionListener(e -> showEditProblemDialog());
+        btnDeleteProblem.addActionListener(e -> deleteProblemAction());
         btnAddTestCase.addActionListener(e -> showAddTestCaseDialog());
+        btnEditTestCase.addActionListener(e -> showEditTestCaseDialog());
+        btnDeleteTestCase.addActionListener(e -> deleteTestCaseAction());
         btnRefresh.addActionListener(e -> refreshProblemsAsync());
 
         // Initial Load
@@ -182,48 +213,79 @@ public class ProblemManagementPanel extends JPanel {
     }
 
     public void refreshProblemsAsync() {
+        Integer selectedId = (currentSelectedProblem != null) ? currentSelectedProblem.getId() : null;
+        refreshProblemsAsync(selectedId);
+    }
+
+    private void refreshProblemsAsync(Integer selectProblemId) {
         CompletableFuture.runAsync(() -> {
             List<ProblemDTO> list = controller.getAllProblems();
             SwingUtilities.invokeLater(() -> {
                 problemsModel.setRowCount(0);
-                for (ProblemDTO p : list) {
+                int rowToSelect = -1;
+                for (int i = 0; i < list.size(); i++) {
+                    ProblemDTO p = list.get(i);
                     problemsModel.addRow(new Object[]{
                             p.getId(), p.getCode(), p.getTitle(), p.getTimeLimitMs(), p.getMemoryLimitMb()
                     });
+                    if (selectProblemId != null && selectProblemId.equals(p.getId())) {
+                        rowToSelect = i;
+                    }
+                }
+                if (rowToSelect >= 0) {
+                    problemsTable.setRowSelectionInterval(rowToSelect, rowToSelect);
+                } else if (selectProblemId == null) {
+                    clearProblemDetails();
                 }
             });
         });
     }
 
+    private void clearProblemDetails() {
+        currentSelectedProblem = null;
+        currentTestCases = new ArrayList<>();
+        lblProblemDetails.setText("Chọn một đề bài từ danh sách bên trái để xem chi tiết");
+        txtDescription.setText("");
+        testCasesModel.setRowCount(0);
+    }
+
     private void onProblemSelected() {
         int row = problemsTable.getSelectedRow();
-        if (row < 0) return;
+        if (row < 0) {
+            return;
+        }
 
-        int id = (int) problemsModel.getValueAt(row, 0);
+        int id = ((Number) problemsModel.getValueAt(row, 0)).intValue();
+        String fallbackCode = String.valueOf(problemsModel.getValueAt(row, 1));
+        String fallbackTitle = String.valueOf(problemsModel.getValueAt(row, 2));
+        int fallbackTl = ((Number) problemsModel.getValueAt(row, 3)).intValue();
+        int fallbackMl = ((Number) problemsModel.getValueAt(row, 4)).intValue();
+
         CompletableFuture.runAsync(() -> {
             ProblemDTO fullProblem = controller.getProblemById(id, true);
             List<TestCaseDTO> tests = (fullProblem != null && fullProblem.getTestCases() != null)
                     ? fullProblem.getTestCases()
                     : controller.getTestCases(id, true);
+            List<TestCaseDTO> safeTests = (tests != null) ? new ArrayList<>(tests) : new ArrayList<>();
 
             SwingUtilities.invokeLater(() -> {
-                String code = (String) problemsModel.getValueAt(row, 1);
-                String title = (String) problemsModel.getValueAt(row, 2);
-                int tl = (int) problemsModel.getValueAt(row, 3);
-                int ml = (int) problemsModel.getValueAt(row, 4);
+                ProblemDTO selected = (fullProblem != null)
+                        ? fullProblem
+                        : new ProblemDTO(id, fallbackCode, fallbackTitle, "", fallbackTl, fallbackMl);
+                currentSelectedProblem = selected;
+                currentTestCases = safeTests;
+                lblProblemDetails.setText(String.format("[%s] %s | Time: %d ms | Mem: %d MB",
+                        selected.getCode(), selected.getTitle(), selected.getTimeLimitMs(), selected.getMemoryLimitMb()));
 
-                currentSelectedProblem = (fullProblem != null) ? fullProblem : new ProblemDTO(id, code, title, "", tl, ml);
-                lblProblemDetails.setText(String.format("[%s] %s | Time: %d ms | Mem: %d MB", code, title, tl, ml));
-
-                if (fullProblem != null && fullProblem.getDescription() != null) {
-                    txtDescription.setText(fullProblem.getDescription());
+                if (selected.getDescription() != null && !selected.getDescription().isEmpty()) {
+                    txtDescription.setText(selected.getDescription());
                 } else {
                     txtDescription.setText("No description available.");
                 }
                 txtDescription.setCaretPosition(0);
 
                 testCasesModel.setRowCount(0);
-                for (TestCaseDTO tc : tests) {
+                for (TestCaseDTO tc : currentTestCases) {
                     testCasesModel.addRow(new Object[]{
                             tc.getTestOrder(),
                             tc.isSample() ? "YES" : "NO (Hidden)",
@@ -236,14 +298,34 @@ public class ProblemManagementPanel extends JPanel {
     }
 
     private void showCreateProblemDialog() {
-        JDialog dialog = new JDialog(SwingUtilities.getWindowAncestor(this), "Tạo Đề Bài Mới", JDialog.ModalityType.APPLICATION_MODAL);
+        openProblemDialog(null);
+    }
+
+    private void showEditProblemDialog() {
+        if (currentSelectedProblem == null || currentSelectedProblem.getId() == null) {
+            JOptionPane.showMessageDialog(this, "Vui lòng chọn một đề bài ở bảng bên trái trước.", "Thông Báo", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        openProblemDialog(currentSelectedProblem);
+    }
+
+    private void openProblemDialog(ProblemDTO existingProblem) {
+        boolean isEdit = existingProblem != null;
+        JDialog dialog = new JDialog(
+                SwingUtilities.getWindowAncestor(this),
+                isEdit ? "Sửa Đề Bài [" + existingProblem.getCode() + "]" : "Tạo Đề Bài Mới",
+                JDialog.ModalityType.APPLICATION_MODAL
+        );
         dialog.setLayout(new MigLayout("insets 15, gap 10", "[right][grow,fill]", "[]"));
 
-        JTextField txtCode = new JTextField(15);
-        JTextField txtTitle = new JTextField(25);
-        JTextField txtTl = new JTextField("1000", 10);
-        JTextField txtMl = new JTextField("256", 10);
-        JTextArea txtDesc = new JTextArea(6, 30);
+        JTextField txtCode = new JTextField(isEdit && existingProblem.getCode() != null ? existingProblem.getCode() : "", 15);
+        JTextField txtTitle = new JTextField(isEdit && existingProblem.getTitle() != null ? existingProblem.getTitle() : "", 25);
+        JTextField txtTl = new JTextField(isEdit ? String.valueOf(existingProblem.getTimeLimitMs()) : "1000", 10);
+        JTextField txtMl = new JTextField(isEdit ? String.valueOf(existingProblem.getMemoryLimitMb()) : "256", 10);
+        JTextArea txtDesc = new JTextArea(
+                isEdit && existingProblem.getDescription() != null ? existingProblem.getDescription() : "",
+                6, 30
+        );
         txtDesc.setLineWrap(true);
         txtDesc.setWrapStyleWord(true);
 
@@ -253,8 +335,8 @@ public class ProblemManagementPanel extends JPanel {
         dialog.add(new JLabel("Giới Hạn Bộ Nhớ (MB):")); dialog.add(txtMl, "wrap");
         dialog.add(new JLabel("Mô Tả Đề Bài:"), "top"); dialog.add(new JScrollPane(txtDesc), "wrap");
 
-        JButton btnSave = new JButton("+ Lưu Đề Bài");
-        btnSave.setBackground(new Color(37, 99, 235));
+        JButton btnSave = new JButton(isEdit ? "Lưu Cập Nhật" : "+ Lưu Đề Bài");
+        btnSave.setBackground(isEdit ? new Color(217, 119, 6) : new Color(37, 99, 235));
         btnSave.setForeground(Color.WHITE);
         btnSave.addActionListener(e -> {
             String code = txtCode.getText().trim().toUpperCase();
@@ -268,19 +350,32 @@ public class ProblemManagementPanel extends JPanel {
             try {
                 tl = Integer.parseInt(txtTl.getText().trim());
                 ml = Integer.parseInt(txtMl.getText().trim());
+                if (tl <= 0 || ml <= 0) {
+                    throw new NumberFormatException("Non-positive limit");
+                }
             } catch (NumberFormatException nfe) {
-                JOptionPane.showMessageDialog(dialog, "Giới hạn thời gian và bộ nhớ phải là số nguyên hợp lệ.", "Lỗi Nhập Liệu", JOptionPane.WARNING_MESSAGE);
+                JOptionPane.showMessageDialog(dialog, "Giới hạn thời gian và bộ nhớ phải là số nguyên dương hợp lệ.", "Lỗi Nhập Liệu", JOptionPane.WARNING_MESSAGE);
                 return;
             }
 
             btnSave.setEnabled(false);
-            ProblemDTO p = new ProblemDTO(null, code, title, txtDesc.getText(), tl, ml);
+            ProblemDTO payload = new ProblemDTO(
+                    isEdit ? existingProblem.getId() : null,
+                    code,
+                    title,
+                    txtDesc.getText(),
+                    tl,
+                    ml
+            );
             CompletableFuture.runAsync(() -> {
                 try {
-                    controller.saveProblem(p);
+                    ProblemDTO result = isEdit ? controller.updateProblem(payload) : controller.saveProblem(payload);
+                    Integer targetId = (result != null && result.getId() != null)
+                            ? result.getId()
+                            : payload.getId();
                     SwingUtilities.invokeLater(() -> {
                         dialog.dispose();
-                        refreshProblemsAsync();
+                        refreshProblemsAsync(targetId);
                     });
                 } catch (Exception ex) {
                     SwingUtilities.invokeLater(() -> {
@@ -297,27 +392,99 @@ public class ProblemManagementPanel extends JPanel {
         dialog.setVisible(true);
     }
 
-    private void showAddTestCaseDialog() {
-        if (currentSelectedProblem == null) {
+    private void deleteProblemAction() {
+        if (currentSelectedProblem == null || currentSelectedProblem.getId() == null) {
             JOptionPane.showMessageDialog(this, "Vui lòng chọn một đề bài ở bảng bên trái trước.", "Thông Báo", JOptionPane.WARNING_MESSAGE);
             return;
         }
 
-        JDialog dialog = new JDialog(SwingUtilities.getWindowAncestor(this), "Thêm Test Case cho [" + currentSelectedProblem.getCode() + "]", JDialog.ModalityType.APPLICATION_MODAL);
+        int problemId = currentSelectedProblem.getId();
+        String label = "[" + currentSelectedProblem.getCode() + "] " + currentSelectedProblem.getTitle();
+        int confirm = JOptionPane.showConfirmDialog(
+                this,
+                "Bạn có chắc chắn muốn xóa đề bài " + label + "?\nToàn bộ Test Cases thuộc đề bài này cũng sẽ bị xóa.",
+                "Xác Nhận Xóa Đề Bài",
+                JOptionPane.YES_NO_OPTION,
+                JOptionPane.WARNING_MESSAGE
+        );
+        if (confirm != JOptionPane.YES_OPTION) {
+            return;
+        }
+
+        btnDeleteProblem.setEnabled(false);
+        CompletableFuture.runAsync(() -> {
+            try {
+                boolean deleted = controller.deleteProblem(problemId);
+                SwingUtilities.invokeLater(() -> {
+                    btnDeleteProblem.setEnabled(true);
+                    if (deleted) {
+                        clearProblemDetails();
+                        refreshProblemsAsync(null);
+                    } else {
+                        JOptionPane.showMessageDialog(this, "Không thể xóa đề bài " + label + ".", "Xóa Thất Bại", JOptionPane.ERROR_MESSAGE);
+                    }
+                });
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> {
+                    btnDeleteProblem.setEnabled(true);
+                    JOptionPane.showMessageDialog(this, "Lỗi xóa đề bài: " + ex.getMessage(), "Lỗi Hệ Thống", JOptionPane.ERROR_MESSAGE);
+                });
+            }
+        });
+    }
+
+    private void showAddTestCaseDialog() {
+        if (currentSelectedProblem == null || currentSelectedProblem.getId() == null) {
+            JOptionPane.showMessageDialog(this, "Vui lòng chọn một đề bài ở bảng bên trái trước.", "Thông Báo", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        openTestCaseDialog(null);
+    }
+
+    private void showEditTestCaseDialog() {
+        if (currentSelectedProblem == null || currentSelectedProblem.getId() == null) {
+            JOptionPane.showMessageDialog(this, "Vui lòng chọn một đề bài ở bảng bên trái trước.", "Thông Báo", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        int selectedRow = testCasesTable.getSelectedRow();
+        if (selectedRow < 0 || selectedRow >= currentTestCases.size()) {
+            JOptionPane.showMessageDialog(this, "Vui lòng chọn một test case trong bảng bên dưới trước.", "Thông Báo", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        openTestCaseDialog(currentTestCases.get(selectedRow));
+    }
+
+    private void openTestCaseDialog(TestCaseDTO existingTestCase) {
+        boolean isEdit = existingTestCase != null;
+        JDialog dialog = new JDialog(
+                SwingUtilities.getWindowAncestor(this),
+                (isEdit ? "Sửa Test Case" : "Thêm Test Case") + " cho [" + currentSelectedProblem.getCode() + "]",
+                JDialog.ModalityType.APPLICATION_MODAL
+        );
         dialog.setLayout(new MigLayout("insets 15, gap 10", "[right][grow,fill]", "[]"));
 
-        JTextField txtOrder = new JTextField(String.valueOf(testCasesModel.getRowCount() + 1), 6);
-        JCheckBox chkSample = new JCheckBox("Là Test Mẫu Công Khai (Thí sinh nhìn thấy khi đọc đề)");
-        JTextArea txtInput = new JTextArea(4, 30);
-        JTextArea txtOutput = new JTextArea(4, 30);
+        JTextField txtOrder = new JTextField(
+                isEdit ? String.valueOf(existingTestCase.getTestOrder()) : String.valueOf(testCasesModel.getRowCount() + 1),
+                6
+        );
+        JCheckBox chkSample = new JCheckBox("Là Test Mẫu Công Khai (Thí sinh nhìn thấy khi đọc đề)",
+                isEdit && existingTestCase.isSample());
+        JTextArea txtInput = new JTextArea(
+                isEdit && existingTestCase.getInputData() != null ? existingTestCase.getInputData() : "",
+                4, 30
+        );
+        JTextArea txtOutput = new JTextArea(
+                isEdit && existingTestCase.getExpectedOutput() != null ? existingTestCase.getExpectedOutput() : "",
+                4, 30
+        );
 
         dialog.add(new JLabel("Thứ Tự Test:")); dialog.add(txtOrder, "wrap");
         dialog.add(chkSample, "span 2, wrap");
         dialog.add(new JLabel("Đầu Vào (Input):"), "top"); dialog.add(new JScrollPane(txtInput), "wrap");
         dialog.add(new JLabel("Đầu Ra Mong Muốn:"), "top"); dialog.add(new JScrollPane(txtOutput), "wrap");
 
-        JButton btnSave = new JButton("+ Thêm Test Case");
-        btnSave.setBackground(new Color(5, 150, 105));
+        JButton btnSave = new JButton(isEdit ? "Lưu Test Case" : "+ Thêm Test Case");
+        btnSave.setBackground(isEdit ? new Color(14, 116, 144) : new Color(5, 150, 105));
         btnSave.setForeground(Color.WHITE);
         btnSave.addActionListener(e -> {
             int order;
@@ -329,9 +496,12 @@ public class ProblemManagementPanel extends JPanel {
             }
 
             btnSave.setEnabled(false);
-            TestCaseDTO tc = new TestCaseDTO(
-                    null,
-                    currentSelectedProblem.getId(),
+            Integer problemId = (isEdit && existingTestCase.getProblemId() != null)
+                    ? existingTestCase.getProblemId()
+                    : currentSelectedProblem.getId();
+            TestCaseDTO payload = new TestCaseDTO(
+                    isEdit ? existingTestCase.getId() : null,
+                    problemId,
                     order,
                     txtInput.getText(),
                     txtOutput.getText(),
@@ -339,7 +509,11 @@ public class ProblemManagementPanel extends JPanel {
             );
             CompletableFuture.runAsync(() -> {
                 try {
-                    controller.addTestCase(tc);
+                    if (isEdit) {
+                        controller.updateTestCase(payload);
+                    } else {
+                        controller.addTestCase(payload);
+                    }
                     SwingUtilities.invokeLater(() -> {
                         dialog.dispose();
                         onProblemSelected();
@@ -347,7 +521,9 @@ public class ProblemManagementPanel extends JPanel {
                 } catch (Exception ex) {
                     SwingUtilities.invokeLater(() -> {
                         btnSave.setEnabled(true);
-                        JOptionPane.showMessageDialog(dialog, "Lỗi thêm test case: " + ex.getMessage(), "Lỗi Hệ Thống", JOptionPane.ERROR_MESSAGE);
+                        JOptionPane.showMessageDialog(dialog,
+                                (isEdit ? "Lỗi cập nhật test case: " : "Lỗi thêm test case: ") + ex.getMessage(),
+                                "Lỗi Hệ Thống", JOptionPane.ERROR_MESSAGE);
                     });
                 }
             });
@@ -357,5 +533,50 @@ public class ProblemManagementPanel extends JPanel {
         dialog.pack();
         dialog.setLocationRelativeTo(this);
         dialog.setVisible(true);
+    }
+
+    private void deleteTestCaseAction() {
+        int selectedRow = testCasesTable.getSelectedRow();
+        if (selectedRow < 0 || selectedRow >= currentTestCases.size()) {
+            JOptionPane.showMessageDialog(this, "Vui lòng chọn một test case trong bảng bên dưới trước.", "Thông Báo", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        TestCaseDTO selectedTc = currentTestCases.get(selectedRow);
+        if (selectedTc.getId() == null) {
+            JOptionPane.showMessageDialog(this, "Test case được chọn không có ID hợp lệ.", "Lỗi Dữ Liệu", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+
+        int confirm = JOptionPane.showConfirmDialog(
+                this,
+                "Bạn có chắc chắn muốn xóa Test Case thứ tự #" + selectedTc.getTestOrder() + "?",
+                "Xác Nhận Xóa Test Case",
+                JOptionPane.YES_NO_OPTION,
+                JOptionPane.WARNING_MESSAGE
+        );
+        if (confirm != JOptionPane.YES_OPTION) {
+            return;
+        }
+
+        int testCaseId = selectedTc.getId();
+        btnDeleteTestCase.setEnabled(false);
+        CompletableFuture.runAsync(() -> {
+            try {
+                boolean deleted = controller.deleteTestCase(testCaseId);
+                SwingUtilities.invokeLater(() -> {
+                    btnDeleteTestCase.setEnabled(true);
+                    if (deleted) {
+                        onProblemSelected();
+                    } else {
+                        JOptionPane.showMessageDialog(this, "Không thể xóa test case.", "Xóa Thất Bại", JOptionPane.ERROR_MESSAGE);
+                    }
+                });
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> {
+                    btnDeleteTestCase.setEnabled(true);
+                    JOptionPane.showMessageDialog(this, "Lỗi xóa test case: " + ex.getMessage(), "Lỗi Hệ Thống", JOptionPane.ERROR_MESSAGE);
+                });
+            }
+        });
     }
 }

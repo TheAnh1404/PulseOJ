@@ -5,6 +5,8 @@ import com.vku.pulseoj.common.dto.JudgeResultDTO;
 import com.vku.pulseoj.common.dto.SubmissionDTO;
 import com.vku.pulseoj.common.enums.Verdict;
 import net.miginfocom.swing.MigLayout;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
@@ -12,12 +14,18 @@ import javax.swing.JDialog;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
+import javax.swing.JSplitPane;
 import javax.swing.JTable;
 import javax.swing.JTabbedPane;
 import javax.swing.JTextArea;
+import javax.swing.JTextPane;
 import javax.swing.SwingUtilities;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
+import javax.swing.text.BadLocationException;
+import javax.swing.text.Style;
+import javax.swing.text.StyleConstants;
+import javax.swing.text.StyledDocument;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
@@ -32,10 +40,14 @@ import java.util.concurrent.CompletableFuture;
  */
 public class SubmissionQueuePanel extends JPanel {
 
+    private static final Logger logger = LoggerFactory.getLogger(SubmissionQueuePanel.class);
+    private static final int MAX_LOG_LENGTH = 120_000;
+
     private final MasterBackendController controller;
     private final DefaultTableModel tableModel;
     private final JTable table;
     private final JLabel lblStats = new JLabel("Submissions in DB: 0 | Queue: 0");
+    private final JTextPane txtDispatcherLog = new JTextPane();
     private final SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss");
 
     public SubmissionQueuePanel(MasterBackendController controller) {
@@ -111,7 +123,39 @@ public class SubmissionQueuePanel extends JPanel {
 
         JScrollPane scrollPane = new JScrollPane(table);
         scrollPane.setBorder(BorderFactory.createLineBorder(new Color(226, 232, 240), 1));
-        add(scrollPane, BorderLayout.CENTER);
+
+        JPanel queuePanel = new JPanel(new BorderLayout());
+        queuePanel.setBorder(BorderFactory.createTitledBorder("Hàng Đợi Bài Nộp Thời Gian Thực (Live Queue)"));
+        queuePanel.add(scrollPane, BorderLayout.CENTER);
+
+        // Bottom Dispatcher & Auto-Failover Log Panel
+        txtDispatcherLog.setEditable(false);
+        txtDispatcherLog.setFont(new Font("Consolas", Font.PLAIN, 12));
+        txtDispatcherLog.setBackground(new Color(248, 250, 252));
+
+        JScrollPane logScrollPane = new JScrollPane(txtDispatcherLog);
+        logScrollPane.setBorder(BorderFactory.createLineBorder(new Color(226, 232, 240), 1));
+
+        JPanel logHeader = new JPanel(new MigLayout("insets 0 4 4 4, fillx", "[grow][]", "[]"));
+        JLabel lblLogHint = new JLabel("Theo dõi sự kiện phân phối bài chấm, lỗi worker và thu hồi bài tự động (Auto-Failover)");
+        lblLogHint.setFont(new Font("Segoe UI", Font.ITALIC, 11));
+        lblLogHint.setForeground(new Color(100, 116, 139));
+        JButton btnClearLog = new JButton("Xóa Nhật Ký");
+        btnClearLog.setBackground(new Color(241, 245, 249));
+        btnClearLog.setForeground(new Color(51, 65, 85));
+        btnClearLog.setFont(new Font("Segoe UI", Font.PLAIN, 11));
+        btnClearLog.addActionListener(e -> txtDispatcherLog.setText(""));
+        logHeader.add(lblLogHint, "align left");
+        logHeader.add(btnClearLog, "align right");
+
+        JPanel logPanel = new JPanel(new BorderLayout(4, 4));
+        logPanel.setBorder(BorderFactory.createTitledBorder("Nhật Ký Điều Phối & Auto-Failover (Failover & Dispatcher Log)"));
+        logPanel.add(logHeader, BorderLayout.NORTH);
+        logPanel.add(logScrollPane, BorderLayout.CENTER);
+
+        JSplitPane splitPane = new JSplitPane(JSplitPane.VERTICAL_SPLIT, queuePanel, logPanel);
+        splitPane.setResizeWeight(0.68);
+        add(splitPane, BorderLayout.CENTER);
 
         // Double-click to inspect submission details and source code
         table.addMouseListener(new java.awt.event.MouseAdapter() {
@@ -229,14 +273,17 @@ public class SubmissionQueuePanel extends JPanel {
     }
 
     public void updateSubmissionProgress(JudgeResultDTO result) {
+        if (result == null) {
+            return;
+        }
         SwingUtilities.invokeLater(() -> {
             for (int r = 0; r < tableModel.getRowCount(); r++) {
-                int id = (int) tableModel.getValueAt(r, 0);
+                int id = ((Number) tableModel.getValueAt(r, 0)).intValue();
                 if (id == result.getSubmissionId()) {
                     String progressStr = "RUNNING (" + result.getCurrentTestIndex() + "/" + result.getTotalTests() + ")";
                     tableModel.setValueAt(progressStr, r, 4);
                     tableModel.setValueAt(result.getExecutionTimeMs(), r, 5);
-                    tableModel.setValueAt(result.getWorkerId(), r, 6);
+                    tableModel.setValueAt(result.getWorkerId() != null ? result.getWorkerId() : "---", r, 6);
                     break;
                 }
             }
@@ -244,14 +291,17 @@ public class SubmissionQueuePanel extends JPanel {
     }
 
     public void updateSubmissionFinal(SubmissionDTO sub) {
+        if (sub == null || sub.getId() == null) {
+            return;
+        }
         SwingUtilities.invokeLater(() -> {
             boolean found = false;
             for (int r = 0; r < tableModel.getRowCount(); r++) {
-                int id = (int) tableModel.getValueAt(r, 0);
+                int id = ((Number) tableModel.getValueAt(r, 0)).intValue();
                 if (id == sub.getId()) {
-                    tableModel.setValueAt(sub.getVerdict().name(), r, 4);
+                    tableModel.setValueAt(sub.getVerdict() != null ? sub.getVerdict().name() : "UNKNOWN", r, 4);
                     tableModel.setValueAt(sub.getExecutionTimeMs(), r, 5);
-                    tableModel.setValueAt(sub.getWorkerId(), r, 6);
+                    tableModel.setValueAt(sub.getWorkerId() != null ? sub.getWorkerId() : "---", r, 6);
                     found = true;
                     break;
                 }
@@ -260,5 +310,74 @@ public class SubmissionQueuePanel extends JPanel {
                 refreshSubmissionsAsync();
             }
         });
+    }
+
+    /**
+     * Appends a timestamped and color-coded entry to the Failover & Dispatcher log pane.
+     *
+     * @param message log content
+     * @param isAlert true to force red bold alert styling (failover, error, poison pill)
+     */
+    public void appendDispatcherLog(String message, boolean isAlert) {
+        if (message == null || message.isBlank()) {
+            return;
+        }
+        Runnable task = () -> appendDispatcherLogOnEdt(message, isAlert);
+        if (SwingUtilities.isEventDispatchThread()) {
+            task.run();
+        } else {
+            SwingUtilities.invokeLater(task);
+        }
+    }
+
+    private void appendDispatcherLogOnEdt(String message, boolean isAlert) {
+        StyledDocument doc = txtDispatcherLog.getStyledDocument();
+        try {
+            if (doc.getLength() > MAX_LOG_LENGTH) {
+                doc.remove(0, doc.getLength() - (MAX_LOG_LENGTH / 2));
+            }
+
+            String timestamp = "[" + timeFmt.format(new Date()) + "] ";
+            Style tsStyle = doc.addStyle("timestamp", null);
+            StyleConstants.setForeground(tsStyle, new Color(100, 116, 139));
+            StyleConstants.setBold(tsStyle, false);
+
+            Style msgStyle = resolveMessageStyle(doc, message, isAlert);
+
+            doc.insertString(doc.getLength(), timestamp, tsStyle);
+            doc.insertString(doc.getLength(), message + "\n", msgStyle);
+            txtDispatcherLog.setCaretPosition(doc.getLength());
+        } catch (BadLocationException e) {
+            logger.warn("Failed to append dispatcher log entry: {}", e.getMessage());
+        }
+    }
+
+    private Style resolveMessageStyle(StyledDocument doc, String message, boolean isAlert) {
+        Style msgStyle = doc.addStyle("logEntry", null);
+        String upper = message.toUpperCase();
+        boolean alertDetected = isAlert
+                || upper.contains("FAILOVER")
+                || upper.contains("POISON")
+                || upper.contains("ABORTED")
+                || upper.contains("CRASHED")
+                || upper.contains("ERROR")
+                || upper.contains("DIED")
+                || upper.contains("OFFLINE")
+                || upper.contains("LỖI");
+
+        if (alertDetected) {
+            StyleConstants.setForeground(msgStyle, new Color(220, 38, 38));
+            StyleConstants.setBold(msgStyle, true);
+        } else if (upper.contains("COMPLETED") || upper.contains("REGISTERED") || upper.contains("THÀNH CÔNG")) {
+            StyleConstants.setForeground(msgStyle, new Color(5, 150, 105));
+            StyleConstants.setBold(msgStyle, upper.contains("COMPLETED"));
+        } else if (upper.contains("DISPATCHED") || upper.contains("QUEUED") || upper.contains("THÔNG BÁO")) {
+            StyleConstants.setForeground(msgStyle, new Color(37, 99, 235));
+            StyleConstants.setBold(msgStyle, false);
+        } else {
+            StyleConstants.setForeground(msgStyle, new Color(30, 41, 59));
+            StyleConstants.setBold(msgStyle, false);
+        }
+        return msgStyle;
     }
 }

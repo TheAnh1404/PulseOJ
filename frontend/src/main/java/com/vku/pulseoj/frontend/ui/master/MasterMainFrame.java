@@ -1,6 +1,5 @@
 package com.vku.pulseoj.frontend.ui.master;
 
-import com.vku.pulseoj.backend.db.NeonDataSourceConfig;
 import com.vku.pulseoj.backend.master.MasterBackendController;
 import com.vku.pulseoj.backend.master.MasterUiListener;
 import com.vku.pulseoj.common.dto.ContestantDTO;
@@ -10,6 +9,7 @@ import com.vku.pulseoj.frontend.ui.monitor.ClusterMonitorPanel;
 import net.miginfocom.swing.MigLayout;
 
 import javax.swing.BorderFactory;
+import javax.swing.JButton;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
@@ -20,6 +20,7 @@ import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.Font;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * [TV1 & TV4] Master Server Main Application Window (Teacher's Control Console).
@@ -33,6 +34,7 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
     private final SubmissionQueuePanel queuePanel;
     private final ClusterMonitorPanel clusterMonitorPanel;
 
+    private final JButton btnAnnounce = new JButton("Thông Báo Phòng Thi");
     private final JLabel lblServerStatus = new JLabel("Status: Initializing...");
     private final JLabel lblDbStatus = new JLabel("DB: Checking...");
     private final JLabel lblRecentEvent = new JLabel("System Ready.");
@@ -82,8 +84,13 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
         headerBanner.add(titleBlock, "align left");
 
         // Status Chips Block
-        JPanel chipsPanel = new JPanel(new MigLayout("insets 0, gap 10", "[][]", "[]"));
+        JPanel chipsPanel = new JPanel(new MigLayout("insets 0, gap 10", "[][][]", "[]"));
         chipsPanel.setBackground(Color.WHITE);
+
+        btnAnnounce.setBackground(new Color(37, 99, 235));
+        btnAnnounce.setForeground(Color.WHITE);
+        btnAnnounce.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        btnAnnounce.addActionListener(e -> broadcastAnnouncementAction());
 
         lblServerStatus.setOpaque(true);
         lblServerStatus.setBackground(new Color(241, 245, 249));
@@ -103,6 +110,7 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
         ));
         lblDbStatus.setFont(new Font("Segoe UI", Font.BOLD, 12));
 
+        chipsPanel.add(btnAnnounce);
         chipsPanel.add(lblServerStatus);
         chipsPanel.add(lblDbStatus);
         headerBanner.add(chipsPanel, "align right");
@@ -135,6 +143,8 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
         new Thread(() -> {
             try {
                 controller.startServer(1099, this, clusterMonitorPanel);
+                boolean mockMode = controller.isMockDbMode();
+                boolean dbConnected = !mockMode && controller.testDbConnection();
 
                 SwingUtilities.invokeLater(() -> {
                     lblServerStatus.setText(String.format("● Master RMI: %s:%d | UDP: 8888/8889",
@@ -146,7 +156,7 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
                             BorderFactory.createEmptyBorder(6, 12, 6, 12)
                     ));
 
-                    if (NeonDataSourceConfig.isMockMode()) {
+                    if (mockMode) {
                         lblDbStatus.setText("[!] Neon DB: MOCK MODE");
                         lblDbStatus.setBackground(new Color(254, 243, 199));
                         lblDbStatus.setForeground(new Color(180, 83, 9));
@@ -154,7 +164,7 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
                                 BorderFactory.createLineBorder(new Color(253, 230, 138), 1),
                                 BorderFactory.createEmptyBorder(6, 12, 6, 12)
                         ));
-                    } else {
+                    } else if (dbConnected) {
                         lblDbStatus.setText("● Neon DB: CONNECTED SSL");
                         lblDbStatus.setBackground(new Color(239, 246, 255));
                         lblDbStatus.setForeground(new Color(29, 78, 216));
@@ -162,6 +172,15 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
                                 BorderFactory.createLineBorder(new Color(191, 219, 254), 1),
                                 BorderFactory.createEmptyBorder(6, 12, 6, 12)
                         ));
+                    } else {
+                        lblDbStatus.setText("× Neon DB: DISCONNECTED");
+                        lblDbStatus.setBackground(new Color(254, 242, 242));
+                        lblDbStatus.setForeground(new Color(220, 38, 38));
+                        lblDbStatus.setBorder(BorderFactory.createCompoundBorder(
+                                BorderFactory.createLineBorder(new Color(254, 202, 202), 1),
+                                BorderFactory.createEmptyBorder(6, 12, 6, 12)
+                        ));
+                        queuePanel.appendDispatcherLog("CẢNH BÁO: Không thể kết nối tới Neon PostgreSQL.", true);
                     }
                 });
             } catch (Exception e) {
@@ -169,12 +188,61 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
                     lblServerStatus.setText("× Server Start Failed: " + e.getMessage());
                     lblServerStatus.setBackground(new Color(254, 242, 242));
                     lblServerStatus.setForeground(new Color(220, 38, 38));
+                    queuePanel.appendDispatcherLog("LỖI KHỞI ĐỘNG MASTER: " + e.getMessage(), true);
                     JOptionPane.showMessageDialog(this,
                             "Failed to start Master Server: " + e.getMessage(),
                             "Server Error", JOptionPane.ERROR_MESSAGE);
                 });
             }
         }, "MasterStartup-Thread").start();
+    }
+
+    private void broadcastAnnouncementAction() {
+        String message = JOptionPane.showInputDialog(
+                this,
+                "Nhập nội dung thông báo phát sóng tới toàn bộ thí sinh đang trực tuyến:",
+                "Thông Báo Phòng Thi",
+                JOptionPane.PLAIN_MESSAGE
+        );
+        if (message == null) {
+            return;
+        }
+        String trimmed = message.trim();
+        if (trimmed.isEmpty()) {
+            JOptionPane.showMessageDialog(this,
+                    "Vui lòng nhập nội dung thông báo.",
+                    "Thiếu Thông Tin",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        btnAnnounce.setEnabled(false);
+        CompletableFuture.runAsync(() -> {
+            try {
+                int deliveredCount = controller.broadcastSystemAnnouncement(trimmed);
+                SwingUtilities.invokeLater(() -> {
+                    btnAnnounce.setEnabled(true);
+                    lblRecentEvent.setText("Thông báo phòng thi đã gửi tới " + deliveredCount + " máy thí sinh.");
+                    queuePanel.appendDispatcherLog(
+                            "Phát thông báo phòng thi (" + deliveredCount + " thí sinh): " + trimmed,
+                            false
+                    );
+                    JOptionPane.showMessageDialog(this,
+                            "Đã phát thông báo thành công tới " + deliveredCount + " thí sinh đang trực tuyến.",
+                            "Thông Báo Phòng Thi",
+                            JOptionPane.INFORMATION_MESSAGE);
+                });
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> {
+                    btnAnnounce.setEnabled(true);
+                    queuePanel.appendDispatcherLog("Lỗi phát thông báo phòng thi: " + ex.getMessage(), true);
+                    JOptionPane.showMessageDialog(this,
+                            "Không thể phát thông báo: " + ex.getMessage(),
+                            "Lỗi Hệ Thống",
+                            JOptionPane.ERROR_MESSAGE);
+                });
+            }
+        });
     }
 
     // =========================================================================
@@ -184,7 +252,9 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
     @Override
     public void onSubmissionQueued(SubmissionDTO submission) {
         SwingUtilities.invokeLater(() -> {
-            lblRecentEvent.setText("Queued sub #" + submission.getId() + " (" + submission.getProblemCode() + ")");
+            String msg = "Queued sub #" + submission.getId() + " (" + submission.getProblemCode() + ")";
+            lblRecentEvent.setText(msg);
+            queuePanel.appendDispatcherLog(msg, false);
             queuePanel.refreshSubmissionsAsync();
         });
     }
@@ -192,7 +262,9 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
     @Override
     public void onSubmissionDispatched(int submissionId, String workerId) {
         SwingUtilities.invokeLater(() -> {
-            lblRecentEvent.setText("Dispatched sub #" + submissionId + " -> [" + workerId + "]");
+            String msg = "Dispatched sub #" + submissionId + " -> [" + workerId + "]";
+            lblRecentEvent.setText(msg);
+            queuePanel.appendDispatcherLog(msg, false);
             queuePanel.refreshSubmissionsAsync();
         });
     }
@@ -210,8 +282,12 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
     public void onSubmissionCompleted(SubmissionDTO submission) {
         SwingUtilities.invokeLater(() -> {
             queuePanel.updateSubmissionFinal(submission);
-            lblRecentEvent.setText(String.format("Sub #%d Completed: %s (%d ms)",
-                    submission.getId(), submission.getVerdict(), submission.getExecutionTimeMs()));
+            String msg = String.format("Sub #%d Completed: %s (%d ms)",
+                    submission.getId(), submission.getVerdict(), submission.getExecutionTimeMs());
+            lblRecentEvent.setText(msg);
+            String compilerOut = submission.getCompilerOutput();
+            boolean isAbort = compilerOut != null && compilerOut.toLowerCase().contains("aborted");
+            queuePanel.appendDispatcherLog(msg, isAbort);
         });
     }
 
@@ -222,6 +298,18 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
 
     @Override
     public void onServerLog(String message) {
-        SwingUtilities.invokeLater(() -> lblRecentEvent.setText(message));
+        SwingUtilities.invokeLater(() -> {
+            String safeMsg = (message != null) ? message : "";
+            lblRecentEvent.setText(safeMsg);
+            String lower = safeMsg.toLowerCase();
+            boolean isAlert = lower.contains("failover")
+                    || lower.contains("aborted")
+                    || lower.contains("crashed")
+                    || lower.contains("poison")
+                    || lower.contains("error")
+                    || lower.contains("died")
+                    || lower.contains("offline");
+            queuePanel.appendDispatcherLog(safeMsg, isAlert);
+        });
     }
 }
