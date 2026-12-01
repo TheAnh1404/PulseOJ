@@ -164,7 +164,7 @@ public class SubmissionQueuePanel extends JPanel {
                 if (e.getClickCount() == 2) {
                     int selectedRow = table.getSelectedRow();
                     if (selectedRow >= 0) {
-                        int subId = (int) tableModel.getValueAt(selectedRow, 0);
+                        int subId = ((Number) tableModel.getValueAt(selectedRow, 0)).intValue();
                         showSubmissionDetailsDialog(subId);
                     }
                 }
@@ -252,23 +252,44 @@ public class SubmissionQueuePanel extends JPanel {
     public void refreshSubmissionsAsync() {
         CompletableFuture.runAsync(() -> {
             List<SubmissionDTO> list = controller.getAllSubmissions();
-            int qSize = (controller.getDispatcher() != null) ? controller.getDispatcher().getQueueSize() : 0;
             SwingUtilities.invokeLater(() -> {
                 tableModel.setRowCount(0);
                 for (SubmissionDTO s : list) {
-                    tableModel.addRow(new Object[]{
-                            s.getId(),
-                            s.getContestantUsername(),
-                            s.getProblemCode(),
-                            s.getLanguage() != null ? s.getLanguage().name() : "N/A",
-                            s.getVerdict() != null ? s.getVerdict().name() : "PENDING",
-                            s.getExecutionTimeMs(),
-                            s.getWorkerId() != null ? s.getWorkerId() : "---",
-                            s.getSubmittedAt() > 0 ? timeFmt.format(new Date(s.getSubmittedAt())) : "N/A"
-                    });
+                    tableModel.addRow(toRowData(s));
                 }
-                lblStats.setText("Submissions in DB: " + list.size() + " | In-Flight/Queue: " + qSize);
+                updateStatsLabel();
             });
+        });
+    }
+
+    public void upsertSubmissionRow(SubmissionDTO sub) {
+        if (sub == null || sub.getId() == null) {
+            return;
+        }
+        runOnEdt(() -> {
+            int row = findRowBySubmissionId(sub.getId());
+            Object[] rowData = toRowData(sub);
+            if (row >= 0) {
+                for (int col = 0; col < rowData.length; col++) {
+                    tableModel.setValueAt(rowData[col], row, col);
+                }
+            } else {
+                tableModel.insertRow(0, rowData);
+            }
+            updateStatsLabel();
+        });
+    }
+
+    public void markSubmissionDispatched(int submissionId, String workerId) {
+        runOnEdt(() -> {
+            int row = findRowBySubmissionId(submissionId);
+            if (row >= 0) {
+                tableModel.setValueAt(Verdict.RUNNING.name(), row, 4);
+                tableModel.setValueAt(workerId != null ? workerId : "---", row, 6);
+            } else {
+                refreshSubmissionsAsync();
+            }
+            updateStatsLabel();
         });
     }
 
@@ -276,16 +297,13 @@ public class SubmissionQueuePanel extends JPanel {
         if (result == null) {
             return;
         }
-        SwingUtilities.invokeLater(() -> {
-            for (int r = 0; r < tableModel.getRowCount(); r++) {
-                int id = ((Number) tableModel.getValueAt(r, 0)).intValue();
-                if (id == result.getSubmissionId()) {
-                    String progressStr = "RUNNING (" + result.getCurrentTestIndex() + "/" + result.getTotalTests() + ")";
-                    tableModel.setValueAt(progressStr, r, 4);
-                    tableModel.setValueAt(result.getExecutionTimeMs(), r, 5);
-                    tableModel.setValueAt(result.getWorkerId() != null ? result.getWorkerId() : "---", r, 6);
-                    break;
-                }
+        runOnEdt(() -> {
+            int row = findRowBySubmissionId(result.getSubmissionId());
+            if (row >= 0) {
+                String progressStr = "RUNNING (" + result.getCurrentTestIndex() + "/" + result.getTotalTests() + ")";
+                tableModel.setValueAt(progressStr, row, 4);
+                tableModel.setValueAt(result.getExecutionTimeMs(), row, 5);
+                tableModel.setValueAt(result.getWorkerId() != null ? result.getWorkerId() : "---", row, 6);
             }
         });
     }
@@ -294,22 +312,55 @@ public class SubmissionQueuePanel extends JPanel {
         if (sub == null || sub.getId() == null) {
             return;
         }
-        SwingUtilities.invokeLater(() -> {
-            boolean found = false;
-            for (int r = 0; r < tableModel.getRowCount(); r++) {
-                int id = ((Number) tableModel.getValueAt(r, 0)).intValue();
-                if (id == sub.getId()) {
-                    tableModel.setValueAt(sub.getVerdict() != null ? sub.getVerdict().name() : "UNKNOWN", r, 4);
-                    tableModel.setValueAt(sub.getExecutionTimeMs(), r, 5);
-                    tableModel.setValueAt(sub.getWorkerId() != null ? sub.getWorkerId() : "---", r, 6);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
+        runOnEdt(() -> {
+            int row = findRowBySubmissionId(sub.getId());
+            if (row >= 0) {
+                tableModel.setValueAt(sub.getVerdict() != null ? sub.getVerdict().name() : "UNKNOWN", row, 4);
+                tableModel.setValueAt(sub.getExecutionTimeMs(), row, 5);
+                tableModel.setValueAt(sub.getWorkerId() != null ? sub.getWorkerId() : "---", row, 6);
+            } else {
                 refreshSubmissionsAsync();
             }
+            updateStatsLabel();
         });
+    }
+
+    private Object[] toRowData(SubmissionDTO sub) {
+        return new Object[]{
+                sub.getId(),
+                sub.getContestantUsername(),
+                sub.getProblemCode(),
+                sub.getLanguage() != null ? sub.getLanguage().name() : "N/A",
+                sub.getVerdict() != null ? sub.getVerdict().name() : "PENDING",
+                sub.getExecutionTimeMs(),
+                sub.getWorkerId() != null ? sub.getWorkerId() : "---",
+                sub.getSubmittedAt() > 0 ? timeFmt.format(new Date(sub.getSubmittedAt())) : "N/A"
+        };
+    }
+
+    private int findRowBySubmissionId(int submissionId) {
+        for (int r = 0; r < tableModel.getRowCount(); r++) {
+            Object val = tableModel.getValueAt(r, 0);
+            if (val instanceof Number && ((Number) val).intValue() == submissionId) {
+                return r;
+            }
+        }
+        return -1;
+    }
+
+    private void updateStatsLabel() {
+        int activeLoad = (controller.getDispatcher() != null)
+                ? controller.getDispatcher().getTotalActiveQueueLoad()
+                : 0;
+        lblStats.setText("Submissions in DB: " + tableModel.getRowCount() + " | In-Flight/Queue: " + activeLoad);
+    }
+
+    private void runOnEdt(Runnable task) {
+        if (SwingUtilities.isEventDispatchThread()) {
+            task.run();
+        } else {
+            SwingUtilities.invokeLater(task);
+        }
     }
 
     /**

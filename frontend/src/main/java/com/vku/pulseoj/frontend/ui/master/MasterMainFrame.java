@@ -7,6 +7,8 @@ import com.vku.pulseoj.common.dto.JudgeResultDTO;
 import com.vku.pulseoj.common.dto.SubmissionDTO;
 import com.vku.pulseoj.frontend.ui.monitor.ClusterMonitorPanel;
 import net.miginfocom.swing.MigLayout;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
@@ -20,14 +22,20 @@ import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.Font;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * [TV1 & TV4] Master Server Main Application Window (Teacher's Control Console).
  */
 public class MasterMainFrame extends JFrame implements MasterUiListener {
 
+    private static final Logger logger = LoggerFactory.getLogger(MasterMainFrame.class);
+
     private final MasterBackendController controller;
+    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
 
     private final ContestantManagementPanel contestantPanel;
     private final ProblemManagementPanel problemPanel;
@@ -43,7 +51,13 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
         super("PulseOJ - Master Server & Distributed Cluster Controller");
         this.controller = controller;
 
-        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                shutdownGracefully();
+            }
+        });
         setSize(1180, 780);
         setMinimumSize(new Dimension(950, 600));
         setLocationRelativeTo(null);
@@ -245,6 +259,26 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
         });
     }
 
+    private void shutdownGracefully() {
+        if (!shuttingDown.compareAndSet(false, true)) {
+            return;
+        }
+        lblRecentEvent.setText("Đang dừng Master Server...");
+        lblServerStatus.setText("Status: Stopping...");
+        CompletableFuture.runAsync(() -> {
+            try {
+                controller.stopServer();
+            } catch (Exception ex) {
+                logger.error("Error stopping Master Server during shutdown: {}", ex.getMessage(), ex);
+            } finally {
+                SwingUtilities.invokeLater(() -> {
+                    dispose();
+                    System.exit(0);
+                });
+            }
+        });
+    }
+
     // =========================================================================
     // MasterUiListener Callbacks (All updates routed to Swing EDT)
     // =========================================================================
@@ -255,7 +289,7 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
             String msg = "Queued sub #" + submission.getId() + " (" + submission.getProblemCode() + ")";
             lblRecentEvent.setText(msg);
             queuePanel.appendDispatcherLog(msg, false);
-            queuePanel.refreshSubmissionsAsync();
+            queuePanel.upsertSubmissionRow(submission);
         });
     }
 
@@ -265,7 +299,7 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
             String msg = "Dispatched sub #" + submissionId + " -> [" + workerId + "]";
             lblRecentEvent.setText(msg);
             queuePanel.appendDispatcherLog(msg, false);
-            queuePanel.refreshSubmissionsAsync();
+            queuePanel.markSubmissionDispatched(submissionId, workerId);
         });
     }
 
