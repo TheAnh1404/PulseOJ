@@ -69,8 +69,10 @@ public class MasterBackendController {
 
         // 2. Export RMI Services
         masterSubmissionService = new MasterSubmissionServiceImpl(contestantDAO, problemDAO, submissionDAO, dispatcher);
+        masterSubmissionService.setMonitorListener(monitorListener);
         masterClusterService = new MasterClusterServiceImpl(dispatcher, submissionDAO, masterSubmissionService);
         masterClusterService.setUiListener(uiListener);
+        masterClusterService.setMonitorListener(monitorListener);
 
         try {
             rmiRegistry = LocateRegistry.createRegistry(rmiPort);

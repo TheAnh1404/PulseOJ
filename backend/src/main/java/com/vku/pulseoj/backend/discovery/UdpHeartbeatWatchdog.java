@@ -89,7 +89,7 @@ public class UdpHeartbeatWatchdog implements Runnable {
                         latestMetrics.put(metrics.getWorkerId(), metrics);
 
                         if (dispatcher != null) {
-                            dispatcher.updateWorkerMetrics(metrics.getWorkerId(), metrics.getCpuLoadPercent());
+                            dispatcher.updateWorkerMetrics(metrics.getWorkerId(), metrics.getCpuLoadPercent(), metrics.getFreeRamMb());
                         }
 
                         if (monitorListener != null) {

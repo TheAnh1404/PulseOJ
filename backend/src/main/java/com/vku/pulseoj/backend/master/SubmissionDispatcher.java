@@ -230,6 +230,13 @@ public class SubmissionDispatcher implements Runnable {
         return best;
     }
 
+    /**
+     * Alias for {@link #pickBestIdleWorker()} matching TV1 design specification.
+     */
+    public WorkerSession selectBestWorker() {
+        return pickBestIdleWorker();
+    }
+
     @Override
     public void run() {
         while (running.get()) {
@@ -259,7 +266,22 @@ public class SubmissionDispatcher implements Runnable {
 
                 // Fetch hidden test cases from DB
                 ProblemDTO problem = problemDAO.getProblemById(submission.getProblemId(), true);
-                List<TestCaseDTO> testCases = problem != null ? problem.getTestCases() : List.of();
+                if (problem == null) {
+                    String errMsg = "Problem not found (id=" + submission.getProblemId() + ")";
+                    logger.error("Cannot dispatch submission #{}: {}", submission.getId(), errMsg);
+                    submission.setVerdict(Verdict.RE);
+                    submission.setCompilerOutput(errMsg);
+                    submissionDAO.updateVerdict(submission.getId(), Verdict.RE, 0, 0, errMsg, targetWorker.workerId);
+                    onTaskCompleted(submission.getId(), targetWorker.workerId);
+                    if (uiListener != null) {
+                        uiListener.onSubmissionCompleted(submission);
+                    }
+                    if (abortListener != null) {
+                        abortListener.onSubmissionAborted(submission);
+                    }
+                    continue;
+                }
+                List<TestCaseDTO> testCases = problem.getTestCases() != null ? problem.getTestCases() : List.of();
 
                 logger.info("Dispatching submission #{} (problem {}) to worker [{}] (CPU: {}%)",
                         submission.getId(), submission.getProblemCode(), targetWorker.workerId, targetWorker.cpuLoad);
@@ -288,6 +310,14 @@ public class SubmissionDispatcher implements Runnable {
 
     public int getQueueSize() {
         return queue.size();
+    }
+
+    public int getInFlightCount() {
+        return inFlightTasks.size();
+    }
+
+    public int getTotalActiveQueueLoad() {
+        return queue.size() + inFlightTasks.size();
     }
 
     public Map<String, WorkerSession> getActiveWorkers() {
