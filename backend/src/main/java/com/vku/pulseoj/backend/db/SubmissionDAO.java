@@ -179,6 +179,36 @@ public class SubmissionDAO {
         return list;
     }
 
+    /**
+     * Checks whether any submissions exist for the given problem id.
+     */
+    public boolean hasSubmissionsForProblem(int problemId) {
+        if (problemId <= 0) {
+            return false;
+        }
+
+        if (NeonDataSourceConfig.isMockMode()) {
+            for (SubmissionDTO sub : MOCK_SUBMISSIONS.values()) {
+                if (sub.getProblemId() != null && sub.getProblemId() == problemId) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        String sql = "SELECT 1 FROM submissions WHERE problem_id = ? LIMIT 1";
+        try (Connection conn = NeonDataSourceConfig.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, problemId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            logger.error("Error checking submissions for problem {}: {}", problemId, e.getMessage());
+        }
+        return false;
+    }
+
     private SubmissionDTO mapRow(ResultSet rs) throws SQLException {
         SubmissionDTO sub = new SubmissionDTO();
         sub.setId(rs.getInt("id"));

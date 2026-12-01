@@ -22,6 +22,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class ProblemDAO {
 
     private static final Logger logger = LoggerFactory.getLogger(ProblemDAO.class);
+    private static final String DELETE_BLOCKED_BY_SUBMISSIONS_MSG =
+            "Không thể xóa đề bài đã có bài nộp của thí sinh để bảo toàn lịch sử chấm bài.";
 
     private static final Object MOCK_LOCK = new Object();
     private static final Map<Integer, ProblemDTO> MOCK_PROBLEMS = new ConcurrentHashMap<>();
@@ -97,7 +99,7 @@ public class ProblemDAO {
                         rs.getInt("time_limit_ms"),
                         rs.getInt("memory_limit_mb")
                 );
-                p.setTestCases(getTestCasesForProblem(p.getId(), false));
+                p.setTestCases(getTestCasesForProblem(conn, p.getId(), false));
                 list.add(p);
             }
         } catch (SQLException e) {
@@ -134,7 +136,7 @@ public class ProblemDAO {
                             rs.getInt("time_limit_ms"),
                             rs.getInt("memory_limit_mb")
                     );
-                    p.setTestCases(getTestCasesForProblem(problemId, includeHidden));
+                    p.setTestCases(getTestCasesForProblem(conn, problemId, includeHidden));
                     return p;
                 }
             }
@@ -146,23 +148,36 @@ public class ProblemDAO {
 
     public List<TestCaseDTO> getTestCasesForProblem(int problemId, boolean includeHidden) {
         if (NeonDataSourceConfig.isMockMode()) {
-            List<TestCaseDTO> all = MOCK_TEST_CASES.getOrDefault(problemId, new ArrayList<>());
             List<TestCaseDTO> result = new ArrayList<>();
-            for (TestCaseDTO tc : all) {
-                if (includeHidden || tc.isSample()) {
-                    result.add(tc);
+            synchronized (MOCK_LOCK) {
+                List<TestCaseDTO> all = MOCK_TEST_CASES.get(problemId);
+                if (all != null) {
+                    for (TestCaseDTO tc : all) {
+                        if (includeHidden || tc.isSample()) {
+                            result.add(tc);
+                        }
+                    }
                 }
             }
+            result.sort(java.util.Comparator.comparingInt(TestCaseDTO::getTestOrder));
             return result;
         }
 
+        try (Connection conn = NeonDataSourceConfig.getConnection()) {
+            return getTestCasesForProblem(conn, problemId, includeHidden);
+        } catch (SQLException e) {
+            logger.error("Error fetching test cases for problem {}: {}", problemId, e.getMessage());
+            return new ArrayList<>();
+        }
+    }
+
+    private List<TestCaseDTO> getTestCasesForProblem(Connection conn, int problemId, boolean includeHidden) {
         List<TestCaseDTO> list = new ArrayList<>();
         String sql = includeHidden
                 ? "SELECT id, problem_id, test_order, input_data, expected_output, is_sample FROM test_cases WHERE problem_id = ? ORDER BY test_order ASC"
                 : "SELECT id, problem_id, test_order, input_data, expected_output, is_sample FROM test_cases WHERE problem_id = ? AND is_sample = TRUE ORDER BY test_order ASC";
 
-        try (Connection conn = NeonDataSourceConfig.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setInt(1, problemId);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
@@ -300,8 +315,16 @@ public class ProblemDAO {
             return false;
         }
 
+        SubmissionDAO submissionDAO = new SubmissionDAO();
+        if (submissionDAO.hasSubmissionsForProblem(problemId)) {
+            throw new IllegalStateException(DELETE_BLOCKED_BY_SUBMISSIONS_MSG);
+        }
+
         if (NeonDataSourceConfig.isMockMode()) {
             synchronized (MOCK_LOCK) {
+                if (submissionDAO.hasSubmissionsForProblem(problemId)) {
+                    throw new IllegalStateException(DELETE_BLOCKED_BY_SUBMISSIONS_MSG);
+                }
                 ProblemDTO removed = MOCK_PROBLEMS.remove(problemId);
                 if (removed == null) {
                     return false;
@@ -328,6 +351,16 @@ public class ProblemDAO {
                 boolean deleted = psProblem.executeUpdate() > 0;
                 conn.commit();
                 return deleted;
+            } catch (SQLException ex) {
+                try {
+                    conn.rollback();
+                } catch (SQLException rollbackEx) {
+                    logger.error("Failed to rollback deleteProblem {}: {}", problemId, rollbackEx.getMessage());
+                }
+                if ("23503".equals(ex.getSQLState())) {
+                    throw new IllegalStateException(DELETE_BLOCKED_BY_SUBMISSIONS_MSG, ex);
+                }
+                throw ex;
             } catch (Exception ex) {
                 try {
                     conn.rollback();
@@ -346,8 +379,13 @@ public class ProblemDAO {
     }
 
     public TestCaseDTO addTestCase(TestCaseDTO testCase) throws Exception {
+        if (testCase == null || testCase.getProblemId() == null || testCase.getProblemId() <= 0) {
+            throw new IllegalArgumentException("TestCase and problemId must be valid");
+        }
+
         if (NeonDataSourceConfig.isMockMode()) {
             synchronized (MOCK_LOCK) {
+                ensureUniqueMockTestOrder(testCase.getProblemId(), testCase.getTestOrder(), null);
                 int id = TEST_CASE_ID_GEN.incrementAndGet();
                 testCase.setId(id);
                 MOCK_TEST_CASES.computeIfAbsent(testCase.getProblemId(), k -> new ArrayList<>()).add(testCase);
@@ -389,6 +427,7 @@ public class ProblemDAO {
                 if (existing == null) {
                     throw new SQLException("TestCase not found with id: " + testCase.getId());
                 }
+                ensureUniqueMockTestOrder(existing.getProblemId(), testCase.getTestOrder(), existing.getId());
                 existing.setTestOrder(testCase.getTestOrder());
                 existing.setInputData(testCase.getInputData());
                 existing.setExpectedOutput(testCase.getExpectedOutput());
@@ -442,6 +481,20 @@ public class ProblemDAO {
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setInt(1, testCaseId);
             return ps.executeUpdate() > 0;
+        }
+    }
+
+    private void ensureUniqueMockTestOrder(int problemId, int testOrder, Integer excludeTestCaseId) {
+        List<TestCaseDTO> existingTests = MOCK_TEST_CASES.get(problemId);
+        if (existingTests == null) {
+            return;
+        }
+        for (TestCaseDTO existing : existingTests) {
+            boolean isSameRecord = excludeTestCaseId != null && excludeTestCaseId.equals(existing.getId());
+            if (!isSameRecord && existing.getTestOrder() == testOrder) {
+                throw new IllegalStateException(
+                        "Test order already exists for problem " + problemId + ": " + testOrder);
+            }
         }
     }
 
