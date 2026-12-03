@@ -10,16 +10,20 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-import java.io.IOException;
 import java.net.ServerSocket;
+import java.rmi.NoSuchObjectException;
 import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
 import java.rmi.server.UnicastRemoteObject;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -77,8 +81,27 @@ public class ClientNetworkCallbackTest {
     }
 
     @Test
-    @DisplayName("Stage 2 - Step 2: Asynchronous login flow with ContestantDTO binding")
-    void testAsyncLogin_Success() throws Exception {
+    @DisplayName("Stage 2 - Step 2: Asynchronous login registers reverse RMI callback immediately before submitting")
+    void testAsyncLogin_RegistersCallbackBeforeSubmitting() throws Exception {
+        CountDownLatch broadcastLatch = new CountDownLatch(1);
+        CountDownLatch scoreboardLatch = new CountDownLatch(1);
+        AtomicReference<String> capturedBroadcast = new AtomicReference<>();
+        AtomicReference<List<ScoreboardRowDTO>> capturedBoard = new AtomicReference<>();
+
+        controller.setUiListener(new ClientUiListener() {
+            @Override public void onTestProgress(JudgeResultDTO result) {}
+            @Override public void onFinalVerdict(SubmissionDTO submission) {}
+            @Override public void onScoreboardUpdated(List<ScoreboardRowDTO> scoreboard) {
+                capturedBoard.set(scoreboard);
+                scoreboardLatch.countDown();
+            }
+            @Override public void onBroadcastMessage(String message) {
+                capturedBroadcast.set(message);
+                broadcastLatch.countDown();
+            }
+            @Override public void onConnectionStateChanged(boolean connected, String message) {}
+        });
+
         controller.connectToMaster("127.0.0.1", mockPort).get(5, TimeUnit.SECONDS);
 
         LoginResponseDTO loginResp = controller.loginAsync("student01", "password123").get(5, TimeUnit.SECONDS);
@@ -88,6 +111,34 @@ public class ClientNetworkCallbackTest {
         assertNotNull(controller.getCurrentContestant());
         assertEquals("student01", controller.getCurrentContestant().getUsername());
         assertEquals("Nguyen Van A", controller.getCurrentContestant().getFullName());
+        assertTrue(controller.isCallbackRegistered(), "Callback must be registered immediately on login");
+        assertEquals(1, mockMaster.registerCount.get(), "Master.registerCallback must be invoked once on login");
+
+        IClientCallbackService registeredStub = mockMaster.registeredCallbacks.get(1);
+        assertNotNull(registeredStub, "Master must hold contestant's callback stub immediately after login");
+
+        // Verify broadcasts and scoreboard updates work BEFORE any submission is sent
+        registeredStub.onSystemBroadcast("Ky thi bat dau!");
+        registeredStub.onScoreboardUpdated(List.of(new ScoreboardRowDTO(1, 1, "student01", "Nguyen Van A", 0, 0)));
+
+        assertTrue(broadcastLatch.await(3, TimeUnit.SECONDS), "Client must receive broadcasts immediately after login");
+        assertEquals("Ky thi bat dau!", capturedBroadcast.get());
+        assertTrue(scoreboardLatch.await(3, TimeUnit.SECONDS), "Client must receive scoreboard updates immediately after login");
+        assertEquals(1, capturedBoard.get().size());
+    }
+
+    @Test
+    @DisplayName("Stage 2 - Step 2b: Failed login does not register callback")
+    void testAsyncLogin_FailedDoesNotRegisterCallback() throws Exception {
+        controller.connectToMaster("127.0.0.1", mockPort).get(5, TimeUnit.SECONDS);
+
+        LoginResponseDTO loginResp = controller.loginAsync("unknown_user", "wrong").get(5, TimeUnit.SECONDS);
+
+        assertNotNull(loginResp);
+        assertFalse(loginResp.isSuccess());
+        assertNull(controller.getCurrentContestant());
+        assertFalse(controller.isCallbackRegistered());
+        assertEquals(0, mockMaster.registerCount.get());
     }
 
     @Test
@@ -179,24 +230,145 @@ public class ClientNetworkCallbackTest {
     }
 
     @Test
-    @DisplayName("Stage 2 - Step 4: Disconnect gracefully unexports callback object and clears state")
-    void testDisconnect_CleanUp() throws Exception {
+    @DisplayName("Stage 2 - Step 4: Disconnect unregisters callback BEFORE unexporting and clears state")
+    void testDisconnect_UnregistersBeforeUnexportAndCleansUp() throws Exception {
         controller.connectToMaster("127.0.0.1", mockPort).get(5, TimeUnit.SECONDS);
         controller.loginAsync("student01", "pass").get(5, TimeUnit.SECONDS);
 
+        IClientCallbackService registeredStub = mockMaster.registeredCallbacks.get(1);
+        assertNotNull(registeredStub);
         assertTrue(controller.isConnected());
+        assertTrue(controller.isCallbackRegistered());
         assertNotNull(controller.getCurrentContestant());
 
         controller.disconnect();
 
         assertFalse(controller.isConnected());
+        assertFalse(controller.isCallbackRegistered());
         assertNull(controller.getCurrentContestant());
+        assertEquals(1, mockMaster.unregisterCount.get(), "disconnect() must call unregisterCallback");
+        assertTrue(mockMaster.lastUnregisterRemovedMatchingStub.get(),
+                "unregisterCallback must match the exact stub registered on login");
+        assertTrue(mockMaster.callbackWasReachableDuringUnregister.get(),
+                "unregisterCallback must be called BEFORE unexportObject so the stub is still valid during RPC");
+        assertNull(mockMaster.registeredCallbacks.get(1), "Master callback map must no longer contain contestant #1");
+
+        // Stub must now be unexported
+        assertThrows(NoSuchObjectException.class, () -> registeredStub.onSystemBroadcast("stale"));
+    }
+
+    @Test
+    @DisplayName("Stage 2 - Step 5: Repeated connectToMaster cleans up prior callback stub before exporting new one")
+    void testConnectToMaster_CleansUpPriorCallbackStub() throws Exception {
+        controller.connectToMaster("127.0.0.1", mockPort).get(5, TimeUnit.SECONDS);
+        controller.loginAsync("student01", "pass").get(5, TimeUnit.SECONDS);
+        IClientCallbackService firstStub = mockMaster.registeredCallbacks.get(1);
+        assertNotNull(firstStub);
+
+        // Reconnect fresh
+        assertTrue(controller.connectToMaster("127.0.0.1", mockPort).get(5, TimeUnit.SECONDS));
+
+        assertEquals(1, mockMaster.unregisterCount.get(), "Prior callback must be unregistered on reconnect");
+        assertThrows(NoSuchObjectException.class, () -> firstStub.onSystemBroadcast("old stub"),
+                "Prior callback stub must be unexported before exporting a new one");
+    }
+
+    @Test
+    @DisplayName("Stage 2 - Step 6: reconnectAsync preserves contestant and re-registers a fresh callback stub")
+    void testReconnectAsync_PreservesContestantAndReregistersCallback() throws Exception {
+        CountDownLatch broadcastLatch = new CountDownLatch(1);
+        AtomicReference<String> msgRef = new AtomicReference<>();
+        controller.setUiListener(new ClientUiListener() {
+            @Override public void onTestProgress(JudgeResultDTO result) {}
+            @Override public void onFinalVerdict(SubmissionDTO submission) {}
+            @Override public void onScoreboardUpdated(List<ScoreboardRowDTO> scoreboard) {}
+            @Override public void onBroadcastMessage(String message) {
+                msgRef.set(message);
+                broadcastLatch.countDown();
+            }
+            @Override public void onConnectionStateChanged(boolean connected, String message) {}
+        });
+
+        controller.connectToMaster("127.0.0.1", mockPort).get(5, TimeUnit.SECONDS);
+        controller.loginAsync("student01", "pass").get(5, TimeUnit.SECONDS);
+        IClientCallbackService firstStub = mockMaster.registeredCallbacks.get(1);
+
+        Boolean reconnected = controller.reconnectAsync().get(5, TimeUnit.SECONDS);
+        assertTrue(reconnected);
+        assertTrue(controller.isConnected());
+        assertTrue(controller.isCallbackRegistered());
+        assertNotNull(controller.getCurrentContestant());
+        assertEquals("student01", controller.getCurrentContestant().getUsername());
+
+        IClientCallbackService secondStub = mockMaster.registeredCallbacks.get(1);
+        assertNotNull(secondStub);
+        assertNotEquals(firstStub, secondStub, "Reconnect must register a newly exported callback stub");
+        assertThrows(NoSuchObjectException.class, () -> firstStub.onSystemBroadcast("stale"));
+
+        secondStub.onSystemBroadcast("Reconnected OK");
+        assertTrue(broadcastLatch.await(3, TimeUnit.SECONDS));
+        assertEquals("Reconnected OK", msgRef.get());
+    }
+
+    @Test
+    @DisplayName("Stage 2 - Step 7: Submit preserves leading indentation and recoverSubmissionStatusAsync works")
+    void testSubmitPreservesIndentationAndRecoverStatus() throws Exception {
+        controller.connectToMaster("127.0.0.1", mockPort).get(5, TimeUnit.SECONDS);
+        controller.loginAsync("student01", "pass").get(5, TimeUnit.SECONDS);
+
+        String pythonWithLeadingSpaces = "    def solve():\n        print(42)\n";
+        ProblemDTO problem = new ProblemDTO(101, "TWO_SUM", "Two Sum", "Find sum", 1000, 256);
+        SubmissionDTO submitted = controller.submitSolutionAsync(problem, Language.PYTHON, pythonWithLeadingSpaces)
+                .get(5, TimeUnit.SECONDS);
+
+        assertEquals(pythonWithLeadingSpaces, mockMaster.lastSubmission.getSourceCode(),
+                "Leading indentation must not be stripped from submitted source code");
+
+        mockMaster.lastSubmission.setVerdict(Verdict.AC);
+        SubmissionDTO recovered = controller.recoverSubmissionStatusAsync(submitted.getId()).get(5, TimeUnit.SECONDS);
+        assertNotNull(recovered);
+        assertEquals(Verdict.AC, recovered.getVerdict());
+    }
+
+    @Test
+    @DisplayName("Stage 2 - Step 8: ClientCallbackServiceImpl ignores null/blank events safely")
+    void testCallbackServiceImpl_NullSafety() throws Exception {
+        ClientCallbackServiceImpl cb = new ClientCallbackServiceImpl();
+        try {
+            AtomicInteger calls = new AtomicInteger();
+            AtomicReference<List<ScoreboardRowDTO>> boardRef = new AtomicReference<>();
+            cb.setUiListener(new ClientUiListener() {
+                @Override public void onTestProgress(JudgeResultDTO result) { calls.incrementAndGet(); }
+                @Override public void onFinalVerdict(SubmissionDTO submission) { calls.incrementAndGet(); }
+                @Override public void onScoreboardUpdated(List<ScoreboardRowDTO> scoreboard) { boardRef.set(scoreboard); }
+                @Override public void onBroadcastMessage(String message) { calls.incrementAndGet(); }
+                @Override public void onConnectionStateChanged(boolean connected, String message) {}
+            });
+
+            cb.onTestProgress(null);
+            cb.onSubmissionFinalVerdict(null);
+            cb.onSystemBroadcast(null);
+            cb.onSystemBroadcast("   ");
+            cb.onScoreboardUpdated(null);
+
+            assertEquals(0, calls.get(), "Null/blank callbacks must not dispatch to UI listener");
+            assertNotNull(boardRef.get(), "Null scoreboard broadcast should normalize to empty list");
+            assertTrue(boardRef.get().isEmpty());
+        } finally {
+            UnicastRemoteObject.unexportObject(cb, true);
+        }
     }
 
     // =========================================================================
     // Mock In-Memory Master RMI Service Implementation
     // =========================================================================
     public static class MockMasterService extends UnicastRemoteObject implements IMasterSubmissionService {
+        public final Map<Integer, IClientCallbackService> registeredCallbacks = new ConcurrentHashMap<>();
+        public final AtomicInteger registerCount = new AtomicInteger();
+        public final AtomicInteger unregisterCount = new AtomicInteger();
+        public final AtomicBoolean lastUnregisterRemovedMatchingStub = new AtomicBoolean(false);
+        public final AtomicBoolean callbackWasReachableDuringUnregister = new AtomicBoolean(false);
+
         public IClientCallbackService lastCallbackStub;
         public SubmissionDTO lastSubmission;
 
@@ -211,6 +383,35 @@ public class ClientNetworkCallbackTest {
                 return LoginResponseDTO.ok("Welcome", contestant);
             }
             return LoginResponseDTO.fail("Invalid credentials");
+        }
+
+        @Override
+        public void registerCallback(int contestantId, IClientCallbackService callback) throws RemoteException {
+            if (callback == null) {
+                return;
+            }
+            if (contestantId <= 0) {
+                throw new RemoteException("Invalid contestantId: " + contestantId);
+            }
+            registeredCallbacks.put(contestantId, callback);
+            this.lastCallbackStub = callback;
+            registerCount.incrementAndGet();
+        }
+
+        @Override
+        public void unregisterCallback(int contestantId, IClientCallbackService callback) throws RemoteException {
+            unregisterCount.incrementAndGet();
+            if (callback != null) {
+                try {
+                    // Verify stub is still exported when unregisterCallback is invoked
+                    callback.onSystemBroadcast("");
+                    callbackWasReachableDuringUnregister.set(true);
+                } catch (RemoteException e) {
+                    callbackWasReachableDuringUnregister.set(false);
+                }
+            }
+            boolean removed = callback != null && registeredCallbacks.remove(contestantId, callback);
+            lastUnregisterRemovedMatchingStub.set(removed);
         }
 
         @Override

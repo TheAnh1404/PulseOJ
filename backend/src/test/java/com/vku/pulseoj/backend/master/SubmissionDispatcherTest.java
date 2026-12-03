@@ -1,7 +1,10 @@
 package com.vku.pulseoj.backend.master;
 
+import com.vku.pulseoj.backend.db.NeonDataSourceConfig;
 import com.vku.pulseoj.backend.db.ProblemDAO;
 import com.vku.pulseoj.backend.db.SubmissionDAO;
+import com.vku.pulseoj.common.dto.ContestantDTO;
+import com.vku.pulseoj.common.dto.JudgeResultDTO;
 import com.vku.pulseoj.common.dto.ProblemDTO;
 import com.vku.pulseoj.common.dto.SubmissionDTO;
 import com.vku.pulseoj.common.dto.TestCaseDTO;
@@ -9,6 +12,9 @@ import com.vku.pulseoj.common.enums.Language;
 import com.vku.pulseoj.common.enums.Verdict;
 import com.vku.pulseoj.common.enums.WorkerStatus;
 import com.vku.pulseoj.common.rmi.IJudgeWorkerService;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -24,15 +30,44 @@ import static org.junit.jupiter.api.Assertions.*;
 
 public class SubmissionDispatcherTest {
 
+    private static String previousMockDbProp;
+
     private ProblemDAO problemDAO;
     private SubmissionDAO submissionDAO;
     private SubmissionDispatcher dispatcher;
+
+    @BeforeAll
+    static void enableMockDbMode() {
+        previousMockDbProp = System.getProperty("PULSE_OFFLINE_MOCK_DB");
+        System.setProperty("PULSE_OFFLINE_MOCK_DB", "true");
+        if (!NeonDataSourceConfig.isMockMode()) {
+            NeonDataSourceConfig.close();
+            NeonDataSourceConfig.init();
+        }
+    }
+
+    @AfterAll
+    static void restoreMockDbMode() {
+        if (previousMockDbProp == null) {
+            System.clearProperty("PULSE_OFFLINE_MOCK_DB");
+        } else {
+            System.setProperty("PULSE_OFFLINE_MOCK_DB", previousMockDbProp);
+        }
+        NeonDataSourceConfig.close();
+    }
 
     @BeforeEach
     public void setUp() {
         problemDAO = new ProblemDAO();
         submissionDAO = new SubmissionDAO();
         dispatcher = new SubmissionDispatcher(problemDAO, submissionDAO);
+    }
+
+    @AfterEach
+    public void tearDown() {
+        if (dispatcher != null) {
+            dispatcher.stop();
+        }
     }
 
     @Test
@@ -234,6 +269,120 @@ public class SubmissionDispatcherTest {
         assertNotNull(abortedRef.get());
         assertEquals(3004, abortedRef.get().getId());
         assertEquals(Verdict.RE, abortedRef.get().getVerdict());
+    }
+
+    @Test
+    public void testFailoverNotifiesUiWhenSubmissionRequeued() throws Exception {
+        MockWorker worker = new MockWorker("worker-ui-fail");
+        dispatcher.registerWorker("worker-ui-fail", "127.0.0.1", 1099, worker);
+
+        List<SubmissionDTO> requeuedSubs = new CopyOnWriteArrayList<>();
+        List<String> logs = new CopyOnWriteArrayList<>();
+        dispatcher.setUiListener(new MasterUiListener() {
+            @Override public void onSubmissionQueued(SubmissionDTO submission) {
+                requeuedSubs.add(submission);
+            }
+            @Override public void onSubmissionDispatched(int submissionId, String workerId) {}
+            @Override public void onTestProgressUpdate(JudgeResultDTO result) {}
+            @Override public void onSubmissionCompleted(SubmissionDTO submission) {}
+            @Override public void onContestantUpdated(ContestantDTO contestant) {}
+            @Override public void onServerLog(String message) {
+                logs.add(message);
+            }
+        });
+
+        SubmissionDTO sub = new SubmissionDTO(4001, 1, "student01", 1, "TWO_SUM", Language.JAVA, "class Main {}");
+        sub.setVerdict(Verdict.RUNNING);
+        sub.setWorkerId("worker-ui-fail");
+
+        var inFlightField = SubmissionDispatcher.class.getDeclaredField("inFlightTasks");
+        inFlightField.setAccessible(true);
+        ((java.util.Map<Integer, SubmissionDTO>) inFlightField.get(dispatcher)).put(sub.getId(), sub);
+        var taskWorkerField = SubmissionDispatcher.class.getDeclaredField("taskToWorkerMap");
+        taskWorkerField.setAccessible(true);
+        ((java.util.Map<Integer, String>) taskWorkerField.get(dispatcher)).put(sub.getId(), "worker-ui-fail");
+
+        dispatcher.updateWorkerStatus("worker-ui-fail", WorkerStatus.OFFLINE);
+
+        assertEquals(1, requeuedSubs.size(), "UI listener must be notified when a task is re-queued on failover");
+        assertEquals(Verdict.PENDING, requeuedSubs.get(0).getVerdict());
+        assertNull(requeuedSubs.get(0).getWorkerId(), "Re-queued task must clear stale workerId for UI display");
+        assertTrue(logs.stream().anyMatch(m -> m.contains("FAILOVER") && m.contains("#4001")));
+    }
+
+    @Test
+    public void testOfflineWorkerRecoversOnlyOnIdleAndWakesDispatcher() throws Exception {
+        CountDownLatch dispatchedLatch = new CountDownLatch(1);
+        MockWorker recoveringWorker = new MockWorker("worker-recover") {
+            @Override
+            public void submitJob(SubmissionDTO submission, ProblemDTO problem, List<TestCaseDTO> testCases) throws RemoteException {
+                super.submitJob(submission, problem, testCases);
+                dispatchedLatch.countDown();
+            }
+        };
+
+        List<String> logs = new CopyOnWriteArrayList<>();
+        dispatcher.setUiListener(new MasterUiListener() {
+            @Override public void onSubmissionQueued(SubmissionDTO submission) {}
+            @Override public void onSubmissionDispatched(int submissionId, String workerId) {}
+            @Override public void onTestProgressUpdate(JudgeResultDTO result) {}
+            @Override public void onSubmissionCompleted(SubmissionDTO submission) {}
+            @Override public void onContestantUpdated(ContestantDTO contestant) {}
+            @Override public void onServerLog(String message) {
+                logs.add(message);
+            }
+        });
+
+        dispatcher.registerWorker("worker-recover", "127.0.0.1", 1105, recoveringWorker);
+        SubmissionDispatcher.WorkerSession session = dispatcher.getActiveWorkers().get("worker-recover");
+        session.currentSubmissionId = 9999;
+
+        // Timeout marks worker OFFLINE
+        dispatcher.updateWorkerStatus("worker-recover", WorkerStatus.OFFLINE);
+        assertEquals(WorkerStatus.OFFLINE, session.status);
+        assertNull(session.currentSubmissionId);
+
+        // Incoming BUSY heartbeat must NOT recover an OFFLINE worker
+        dispatcher.updateWorkerStatus("worker-recover", WorkerStatus.BUSY);
+        assertEquals(WorkerStatus.OFFLINE, session.status, "OFFLINE worker must ignore BUSY status");
+
+        // Enqueue a submission while worker is OFFLINE; start dispatcher
+        dispatcher.start();
+        SubmissionDTO pendingSub = new SubmissionDTO(5001, 1, "student01", 1, "TWO_SUM", Language.JAVA, "class Main {}");
+        dispatcher.enqueueSubmission(pendingSub);
+        Thread.sleep(150);
+        assertEquals(0, recoveringWorker.jobsReceived.get(), "OFFLINE worker must not receive jobs");
+
+        // Incoming IDLE heartbeat recovers worker OFFLINE -> IDLE and wakes dispatcher immediately
+        dispatcher.updateWorkerStatus("worker-recover", WorkerStatus.IDLE);
+        assertTrue(dispatchedLatch.await(2, TimeUnit.SECONDS),
+                "Dispatcher must wake and dispatch pending job upon OFFLINE -> IDLE recovery");
+        assertEquals(1, recoveringWorker.jobsReceived.get());
+        assertTrue(logs.stream().anyMatch(m -> m.contains("recovered") && m.contains("worker-recover")));
+    }
+
+    @Test
+    public void testClaimTaskCompletionGuardsOwnership() throws Exception {
+        CountDownLatch dispatchedLatch = new CountDownLatch(1);
+        MockWorker workerA = new MockWorker("worker-claim-a") {
+            @Override
+            public void submitJob(SubmissionDTO submission, ProblemDTO problem, List<TestCaseDTO> testCases) throws RemoteException {
+                super.submitJob(submission, problem, testCases);
+                dispatchedLatch.countDown();
+            }
+        };
+        dispatcher.registerWorker("worker-claim-a", "127.0.0.1", 1106, workerA);
+        dispatcher.start();
+
+        SubmissionDTO sub = new SubmissionDTO(6001, 1, "student01", 1, "TWO_SUM", Language.JAVA, "class Main {}");
+        dispatcher.enqueueSubmission(sub);
+        assertTrue(dispatchedLatch.await(3, TimeUnit.SECONDS));
+
+        assertFalse(dispatcher.claimTaskCompletion(6001, "worker-wrong"), "Wrong worker must not claim completion");
+        assertTrue(dispatcher.isTaskAssignedToWorker(6001, "worker-claim-a"));
+        assertTrue(dispatcher.claimTaskCompletion(6001, "worker-claim-a"), "Owning worker must claim completion");
+        assertFalse(dispatcher.claimTaskCompletion(6001, "worker-claim-a"), "Duplicate completion must be rejected");
+        assertEquals(WorkerStatus.IDLE, dispatcher.getActiveWorkers().get("worker-claim-a").status);
     }
 
     private static class MockWorker implements IJudgeWorkerService {

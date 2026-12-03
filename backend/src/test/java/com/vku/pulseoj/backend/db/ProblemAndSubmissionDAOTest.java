@@ -5,6 +5,7 @@ import com.vku.pulseoj.common.dto.SubmissionDTO;
 import com.vku.pulseoj.common.dto.TestCaseDTO;
 import com.vku.pulseoj.common.enums.Language;
 import com.vku.pulseoj.common.enums.Verdict;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -17,17 +18,29 @@ import static org.junit.jupiter.api.Assertions.*;
 public class ProblemAndSubmissionDAOTest {
 
     private static final AtomicInteger SEQ = new AtomicInteger();
+    private static String previousMockDbProp;
     private final ProblemDAO problemDAO = new ProblemDAO();
     private final SubmissionDAO submissionDAO = new SubmissionDAO();
 
     @BeforeAll
     static void enableMockDbMode() {
+        previousMockDbProp = System.getProperty("PULSE_OFFLINE_MOCK_DB");
         System.setProperty("PULSE_OFFLINE_MOCK_DB", "true");
         if (!NeonDataSourceConfig.isMockMode()) {
             NeonDataSourceConfig.close();
             NeonDataSourceConfig.init();
         }
         assertTrue(NeonDataSourceConfig.isMockMode(), "Tests must run in Mock DB mode");
+    }
+
+    @AfterAll
+    static void restoreMockDbMode() {
+        if (previousMockDbProp == null) {
+            System.clearProperty("PULSE_OFFLINE_MOCK_DB");
+        } else {
+            System.setProperty("PULSE_OFFLINE_MOCK_DB", previousMockDbProp);
+        }
+        NeonDataSourceConfig.close();
     }
 
     private static String uniqueCode(String prefix) {
@@ -213,5 +226,23 @@ public class ProblemAndSubmissionDAOTest {
             assertTrue(all.get(i - 1).getId() > all.get(i).getId(),
                     "getAllSubmissions must return submissions in descending id order");
         }
+    }
+
+    @Test
+    void saveSubmissionEnforcesAuthoritativeServerClock() throws Exception {
+        int contestantId = 850_000 + SEQ.incrementAndGet();
+        ProblemDTO prob = problemDAO.saveProblem(new ProblemDTO(null, uniqueCode("clk"), "Clock Prob", null, 1000, 256));
+        assertEquals("", prob.getDescription(), "Null problem description must be normalized to empty string");
+
+        SubmissionDTO skewed = new SubmissionDTO(
+                null, contestantId, "skewUser", prob.getId(), prob.getCode(), Language.JAVA, "class Main {}");
+        skewed.setSubmittedAt(1000L); // Severely skewed client timestamp
+
+        long before = System.currentTimeMillis();
+        SubmissionDTO saved = submissionDAO.saveSubmission(skewed);
+        long after = System.currentTimeMillis();
+
+        assertTrue(saved.getSubmittedAt() >= before && saved.getSubmittedAt() <= after,
+                "saveSubmission must stamp authoritative Master Server time instead of trusting client clock");
     }
 }

@@ -1,6 +1,7 @@
 package com.vku.pulseoj.backend.db;
 
 import com.vku.pulseoj.common.dto.ContestantDTO;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -13,16 +14,28 @@ import static org.junit.jupiter.api.Assertions.*;
 public class ContestantAccountDAOTest {
 
     private static final AtomicInteger SEQ = new AtomicInteger();
+    private static String previousMockDbProp;
     private final ContestantAccountDAO dao = new ContestantAccountDAO();
 
     @BeforeAll
     static void enableMockDbMode() {
+        previousMockDbProp = System.getProperty("PULSE_OFFLINE_MOCK_DB");
         System.setProperty("PULSE_OFFLINE_MOCK_DB", "true");
         if (!NeonDataSourceConfig.isMockMode()) {
             NeonDataSourceConfig.close();
             NeonDataSourceConfig.init();
         }
         assertTrue(NeonDataSourceConfig.isMockMode(), "Tests must run in Mock DB mode");
+    }
+
+    @AfterAll
+    static void restoreMockDbMode() {
+        if (previousMockDbProp == null) {
+            System.clearProperty("PULSE_OFFLINE_MOCK_DB");
+        } else {
+            System.setProperty("PULSE_OFFLINE_MOCK_DB", previousMockDbProp);
+        }
+        NeonDataSourceConfig.close();
     }
 
     private static String uniqueUsername(String prefix) {

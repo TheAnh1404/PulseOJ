@@ -20,6 +20,7 @@ import com.vku.pulseoj.common.enums.Verdict;
 import com.vku.pulseoj.common.enums.WorkerStatus;
 import com.vku.pulseoj.common.rmi.IClientCallbackService;
 import com.vku.pulseoj.common.rmi.IJudgeWorkerService;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -38,6 +39,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 public class MasterRmiServicesTest {
 
+    private static String previousMockDbProp;
+
     private ContestantAccountDAO contestantDAO;
     private ProblemDAO problemDAO;
     private SubmissionDAO submissionDAO;
@@ -47,8 +50,22 @@ public class MasterRmiServicesTest {
 
     @BeforeAll
     static void enableMockDb() {
+        previousMockDbProp = System.getProperty("PULSE_OFFLINE_MOCK_DB");
         System.setProperty("PULSE_OFFLINE_MOCK_DB", "true");
-        NeonDataSourceConfig.init();
+        if (!NeonDataSourceConfig.isMockMode()) {
+            NeonDataSourceConfig.close();
+            NeonDataSourceConfig.init();
+        }
+    }
+
+    @AfterAll
+    static void restoreMockDb() {
+        if (previousMockDbProp == null) {
+            System.clearProperty("PULSE_OFFLINE_MOCK_DB");
+        } else {
+            System.setProperty("PULSE_OFFLINE_MOCK_DB", previousMockDbProp);
+        }
+        NeonDataSourceConfig.close();
     }
 
     @BeforeEach
@@ -144,12 +161,25 @@ public class MasterRmiServicesTest {
         RecordingClientCallback healthyCallback = new RecordingClientCallback();
         DeadClientCallback deadCallback = new DeadClientCallback();
 
+        // Register dead user via registerCallback so only healthySub needs to be dispatched
+        submissionService.registerCallback(deadUser.getId(), deadCallback);
+
+        CountDownLatch dispatchedLatch = new CountDownLatch(1);
+        DummyWorker worker = new DummyWorker() {
+            @Override
+            public void submitJob(SubmissionDTO submission, ProblemDTO problem, List<TestCaseDTO> testCases) {
+                super.submitJob(submission, problem, testCases);
+                dispatchedLatch.countDown();
+            }
+        };
+        clusterService.registerWorker("worker-sb-1", "127.0.0.1", 1105, worker);
+        dispatcher.start();
+
         SubmissionDTO healthySub = submissionService.submitSolution(new SubmissionDTO(
                 null, healthyUser.getId(), healthyUser.getUsername(), 1, "TWO_SUM", Language.JAVA, "class Main {}"
         ), healthyCallback);
-        submissionService.submitSolution(new SubmissionDTO(
-                null, deadUser.getId(), deadUser.getUsername(), 1, "TWO_SUM", Language.JAVA, "class Main {}"
-        ), deadCallback);
+
+        assertTrue(dispatchedLatch.await(3, TimeUnit.SECONDS), "Submission should be dispatched to worker-sb-1");
 
         healthySub.setVerdict(Verdict.AC);
         healthySub.setExecutionTimeMs(42);
@@ -187,18 +217,33 @@ public class MasterRmiServicesTest {
         };
         submissionService.setMonitorListener(listener);
         clusterService.setMonitorListener(listener);
+        dispatcher.setMonitorListener(listener);
 
         RecordingClientCallback callback = new RecordingClientCallback();
 
         LoginResponseDTO loginResp = submissionService.login(new LoginRequestDTO(username, "pass123", "192.168.1.50"));
         assertTrue(loginResp.isSuccess());
+        submissionService.registerCallback(user.getId(), callback);
+
+        CountDownLatch firstDispatched = new CountDownLatch(1);
+        CountDownLatch secondDispatched = new CountDownLatch(2);
+        DummyWorker worker = new DummyWorker() {
+            @Override
+            public void submitJob(SubmissionDTO submission, ProblemDTO problem, List<TestCaseDTO> testCases) {
+                super.submitJob(submission, problem, testCases);
+                firstDispatched.countDown();
+                secondDispatched.countDown();
+            }
+        };
+        assertTrue(clusterService.registerWorker("worker-mon-1", "192.168.1.20", 1101, worker));
+        dispatcher.start();
 
         SubmissionDTO saved = submissionService.submitSolution(new SubmissionDTO(
                 null, user.getId(), username, 1, "TWO_SUM", Language.JAVA, "class Main {}"
         ), callback);
+        assertTrue(firstDispatched.await(3, TimeUnit.SECONDS), "First submission should be dispatched");
         assertEquals(1, submissionService.broadcastSystemAnnouncement("Ping all"));
 
-        assertTrue(clusterService.registerWorker("worker-mon-1", "192.168.1.20", 1101, new DummyWorker()));
         clusterService.reportTestProgress(new JudgeResultDTO(
                 saved.getId(), Verdict.AC, 1, 3, 15, 512, "worker-mon-1", false
         ));
@@ -208,6 +253,9 @@ public class MasterRmiServicesTest {
         saved.setMemoryUsedKb(512);
         saved.setWorkerId("worker-mon-1");
         clusterService.reportFinalVerdict(saved);
+
+        submissionService.unregisterCallback(user.getId(), callback);
+        clusterService.unregisterWorker("worker-mon-1");
 
         List<String> rmiCallSummaries = loggedPackets.stream()
                 .filter(p -> "RMI-CALL".equals(p.getProtocol()))
@@ -219,8 +267,12 @@ public class MasterRmiServicesTest {
                 .toList();
 
         assertTrue(rmiCallSummaries.stream().anyMatch(s -> s.startsWith("login(")), "Expected RMI-CALL for login");
+        assertTrue(rmiCallSummaries.stream().anyMatch(s -> s.startsWith("registerCallback(")), "Expected RMI-CALL for registerCallback");
+        assertTrue(rmiCallSummaries.stream().anyMatch(s -> s.startsWith("unregisterCallback(")), "Expected RMI-CALL for unregisterCallback");
         assertTrue(rmiCallSummaries.stream().anyMatch(s -> s.startsWith("submitSolution(")), "Expected RMI-CALL for submitSolution");
+        assertTrue(rmiCallSummaries.stream().anyMatch(s -> s.startsWith("submitJob(")), "Expected RMI-CALL for submitJob dispatch");
         assertTrue(rmiCallSummaries.stream().anyMatch(s -> s.startsWith("registerWorker(")), "Expected RMI-CALL for registerWorker");
+        assertTrue(rmiCallSummaries.stream().anyMatch(s -> s.startsWith("unregisterWorker(")), "Expected RMI-CALL for unregisterWorker");
         assertTrue(rmiCallSummaries.stream().anyMatch(s -> s.startsWith("reportTestProgress(")), "Expected RMI-CALL for reportTestProgress");
         assertTrue(rmiCallSummaries.stream().anyMatch(s -> s.startsWith("reportFinalVerdict(")), "Expected RMI-CALL for reportFinalVerdict");
 
@@ -239,16 +291,186 @@ public class MasterRmiServicesTest {
         };
         submissionService.setMonitorListener(throwingListener);
         clusterService.setMonitorListener(throwingListener);
+        dispatcher.setMonitorListener(throwingListener);
 
+        assertTrue(clusterService.registerWorker("worker-mon-1", "192.168.1.20", 1101, worker));
         assertDoesNotThrow(() -> submissionService.login(new LoginRequestDTO(username, "pass123", "127.0.0.1")));
         SubmissionDTO second = assertDoesNotThrow(() -> submissionService.submitSolution(
                 new SubmissionDTO(null, user.getId(), username, 1, "TWO_SUM", Language.JAVA, "class Main {}"), callback));
+        assertTrue(secondDispatched.await(3, TimeUnit.SECONDS), "Second submission should be dispatched");
         assertDoesNotThrow(() -> submissionService.broadcastSystemAnnouncement("Still works"));
         assertDoesNotThrow(() -> clusterService.reportTestProgress(
                 new JudgeResultDTO(second.getId(), Verdict.AC, 1, 1, 5, 128, "worker-mon-1", false)));
         second.setVerdict(Verdict.AC);
         second.setWorkerId("worker-mon-1");
         assertDoesNotThrow(() -> clusterService.reportFinalVerdict(second));
+    }
+
+    @Test
+    void testRegisterAndUnregisterCallbackLifecycleAndStaleGuard() throws Exception {
+        long tag = System.nanoTime();
+        ContestantDTO user = contestantDAO.createContestant("cb_user_" + tag, "pass123", "Callback User");
+        ContestantDTO lockedUser = contestantDAO.createContestant("cb_locked_" + tag, "pass123", "Locked User");
+        contestantDAO.setLockStatus(lockedUser.getId(), true);
+
+        RecordingClientCallback session1 = new RecordingClientCallback();
+        RecordingClientCallback session2 = new RecordingClientCallback();
+
+        // Null callback is silently ignored
+        assertDoesNotThrow(() -> submissionService.registerCallback(user.getId(), null));
+        assertNull(submissionService.getClientCallback(user.getId()));
+
+        // Invalid, missing, or locked contestant must be rejected
+        assertThrows(RemoteException.class, () -> submissionService.registerCallback(0, session1));
+        assertThrows(RemoteException.class, () -> submissionService.registerCallback(-5, session1));
+        assertThrows(RemoteException.class, () -> submissionService.registerCallback(99999999, session1));
+        assertThrows(RemoteException.class, () -> submissionService.registerCallback(lockedUser.getId(), session1));
+
+        // Valid registerCallback receives broadcasts immediately before submitting any code
+        submissionService.registerCallback(user.getId(), session1);
+        assertEquals(1, submissionService.broadcastSystemAnnouncement("Welcome to the contest!"));
+        assertEquals(List.of("Welcome to the contest!"), session1.broadcasts);
+
+        // Newer session replaces older session; old session disconnecting must NOT evict newer session
+        submissionService.registerCallback(user.getId(), session2);
+        submissionService.unregisterCallback(user.getId(), session1);
+        assertSame(session2, submissionService.getClientCallback(user.getId()),
+                "Stale unregisterCallback must not remove a newer active session callback");
+
+        // Matching unregisterCallback cleanly removes the active session
+        submissionService.unregisterCallback(user.getId(), session2);
+        assertNull(submissionService.getClientCallback(user.getId()));
+    }
+
+    @Test
+    void testMidJudgeReconnectFallbackDeliversProgressAndFinalVerdictToNewSession() throws Exception {
+        long tag = System.nanoTime();
+        ContestantDTO user = contestantDAO.createContestant("reconnect_" + tag, "pass123", "Reconnect User");
+
+        DeadClientCallback oldDeadCb = new DeadClientCallback();
+        RecordingClientCallback newLiveCb = new RecordingClientCallback();
+
+        CountDownLatch dispatchedLatch = new CountDownLatch(1);
+        DummyWorker worker = new DummyWorker() {
+            @Override
+            public void submitJob(SubmissionDTO submission, ProblemDTO problem, List<TestCaseDTO> testCases) {
+                super.submitJob(submission, problem, testCases);
+                dispatchedLatch.countDown();
+            }
+        };
+        clusterService.registerWorker("worker-rec-1", "127.0.0.1", 1110, worker);
+        dispatcher.start();
+
+        // 1. User submits with oldDeadCb, which fails on Test #1 BEFORE user reconnects
+        SubmissionDTO sub = submissionService.submitSolution(new SubmissionDTO(
+                null, user.getId(), user.getUsername(), 1, "TWO_SUM", Language.JAVA, "class Main {}"
+        ), oldDeadCb);
+        assertTrue(dispatchedLatch.await(3, TimeUnit.SECONDS));
+
+        clusterService.reportTestProgress(new JudgeResultDTO(
+                sub.getId(), Verdict.AC, 1, 3, 10, 256, "worker-rec-1", false
+        ));
+        assertNull(submissionService.getCallbackForSubmission(sub.getId()), "Dead primary submission callback should be cleared");
+
+        // 2. User reconnects mid-judge and registers newLiveCb
+        submissionService.registerCallback(user.getId(), newLiveCb);
+
+        // 3. Test #2 progress and final verdict must fall back to clientCallbacks.get(contestantId)
+        clusterService.reportTestProgress(new JudgeResultDTO(
+                sub.getId(), Verdict.AC, 2, 3, 12, 256, "worker-rec-1", false
+        ));
+        assertEquals(1, newLiveCb.progressUpdates.size(), "Reconnected client must receive Test #2 progress via fallback");
+        assertEquals(2, newLiveCb.progressUpdates.get(0).getCurrentTestIndex());
+
+        sub.setVerdict(Verdict.AC);
+        sub.setExecutionTimeMs(25);
+        sub.setMemoryUsedKb(512);
+        sub.setWorkerId("worker-rec-1");
+        clusterService.reportFinalVerdict(sub);
+
+        assertEquals(1, newLiveCb.finalVerdicts.size(), "Reconnected client must receive final verdict via fallback");
+        assertEquals(Verdict.AC, newLiveCb.finalVerdicts.get(0).getVerdict());
+    }
+
+    @Test
+    void testSplitBrainGuardBlocksStaleWorkerAfterFailover() throws Exception {
+        long tag = System.nanoTime();
+        ContestantDTO user = contestantDAO.createContestant("splitbrain_" + tag, "pass123", "Split Brain User");
+        RecordingClientCallback callback = new RecordingClientCallback();
+
+        CountDownLatch assignedToStaleLatch = new CountDownLatch(1);
+        CountDownLatch assignedToBackupLatch = new CountDownLatch(1);
+
+        DummyWorker staleWorker = new DummyWorker() {
+            @Override
+            public void submitJob(SubmissionDTO submission, ProblemDTO problem, List<TestCaseDTO> testCases) {
+                super.submitJob(submission, problem, testCases);
+                assignedToStaleLatch.countDown();
+            }
+        };
+        DummyWorker backupWorker = new DummyWorker() {
+            @Override
+            public void submitJob(SubmissionDTO submission, ProblemDTO problem, List<TestCaseDTO> testCases) {
+                super.submitJob(submission, problem, testCases);
+                assignedToBackupLatch.countDown();
+            }
+        };
+
+        clusterService.registerWorker("worker-stale", "127.0.0.1", 1120, staleWorker);
+        dispatcher.start();
+
+        SubmissionDTO sub = submissionService.submitSolution(new SubmissionDTO(
+                null, user.getId(), user.getUsername(), 1, "TWO_SUM", Language.JAVA, "class Main {}"
+        ), callback);
+        assertTrue(assignedToStaleLatch.await(3, TimeUnit.SECONDS), "Initial dispatch to worker-stale");
+
+        // Watchdog marks worker-stale OFFLINE -> task re-queued; backupWorker joins and takes over
+        dispatcher.updateWorkerStatus("worker-stale", WorkerStatus.OFFLINE);
+        clusterService.registerWorker("worker-backup", "127.0.0.1", 1121, backupWorker);
+        assertTrue(assignedToBackupLatch.await(3, TimeUnit.SECONDS), "Failover dispatch to worker-backup");
+        assertTrue(dispatcher.isTaskAssignedToWorker(sub.getId(), "worker-backup"));
+
+        // Partitioned stale worker wakes up and attempts to report progress & final WA verdict -> MUST BE IGNORED
+        clusterService.reportTestProgress(new JudgeResultDTO(
+                sub.getId(), Verdict.WA, 2, 3, 99, 512, "worker-stale", false
+        ));
+        SubmissionDTO staleFinal = new SubmissionDTO(
+                sub.getId(), user.getId(), user.getUsername(), 1, "TWO_SUM", Language.JAVA, "class Main {}");
+        staleFinal.setVerdict(Verdict.WA);
+        staleFinal.setExecutionTimeMs(99);
+        staleFinal.setWorkerId("worker-stale");
+        clusterService.reportFinalVerdict(staleFinal);
+
+        assertEquals(0, callback.progressUpdates.size(), "Stale worker progress must be rejected");
+        assertEquals(0, callback.finalVerdicts.size(), "Stale worker final verdict must be rejected");
+        assertTrue(dispatcher.isTaskAssignedToWorker(sub.getId(), "worker-backup"),
+                "Backup worker must retain ownership of the submission");
+        assertNotEquals(Verdict.WA, submissionDAO.getById(sub.getId()).getVerdict(),
+                "Stale worker must not corrupt DB verdict");
+
+        // Legitimate backup worker reports progress and final AC verdict -> ACCEPTED
+        clusterService.reportTestProgress(new JudgeResultDTO(
+                sub.getId(), Verdict.AC, 1, 3, 15, 256, "worker-backup", false
+        ));
+        SubmissionDTO backupFinal = new SubmissionDTO(
+                sub.getId(), user.getId(), user.getUsername(), 1, "TWO_SUM", Language.JAVA, "class Main {}");
+        backupFinal.setVerdict(Verdict.AC);
+        backupFinal.setExecutionTimeMs(18);
+        backupFinal.setMemoryUsedKb(256);
+        backupFinal.setWorkerId("worker-backup");
+        clusterService.reportFinalVerdict(backupFinal);
+
+        assertEquals(1, callback.progressUpdates.size());
+        assertEquals("worker-backup", callback.progressUpdates.get(0).getWorkerId());
+        assertEquals(1, callback.finalVerdicts.size());
+        assertEquals(Verdict.AC, callback.finalVerdicts.get(0).getVerdict());
+        assertEquals("worker-backup", submissionDAO.getById(sub.getId()).getWorkerId());
+
+        // Late stale report after completion must also be ignored
+        staleFinal.setVerdict(Verdict.CE);
+        clusterService.reportFinalVerdict(staleFinal);
+        assertEquals(Verdict.AC, submissionDAO.getById(sub.getId()).getVerdict(),
+                "Late stale verdict after completion must not overwrite AC");
     }
 
     @Test

@@ -1,6 +1,7 @@
 package com.vku.pulseoj.backend.client;
 
 import com.vku.pulseoj.common.dto.ContestantDTO;
+import com.vku.pulseoj.common.dto.ProblemDTO;
 import com.vku.pulseoj.common.dto.ScoreboardRowDTO;
 import com.vku.pulseoj.common.dto.SubmissionDTO;
 import com.vku.pulseoj.common.enums.Language;
@@ -10,7 +11,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -216,6 +217,97 @@ public class IcpcScoreboardCalculatorTest {
         assertEquals(2, board.size());
         assertEquals(1, board.get(0).getRank());
         assertEquals(1, board.get(1).getRank(), "Both contestants must share Rank 1 due to tie");
+    }
+
+    @Test
+    @DisplayName("Edge Case 8: Deterministic tie-breaking regardless of input order and standard competition rank skip")
+    void testDeterministicTieBreaking_OrderIndependent() {
+        ContestantDTO dave = new ContestantDTO(4, "dave", "Dave Pham", false, Instant.now());
+        List<SubmissionDTO> subs = List.of(
+                createSub(801, charlie, "P1", Verdict.AC, 20),
+                createSub(802, alice, "P1", Verdict.AC, 20),
+                createSub(803, bob, "P1", Verdict.AC, 20),
+                createSub(804, dave, "P1", Verdict.AC, 35)
+        );
+
+        List<ScoreboardRowDTO> boardOrder1 = IcpcScoreboardCalculator.calculate(
+                List.of(charlie, bob, dave, alice), subs, contestStartTime);
+        List<ScoreboardRowDTO> boardOrder2 = IcpcScoreboardCalculator.calculate(
+                List.of(dave, alice, charlie, bob), subs, contestStartTime);
+
+        List<String> expectedUsernames = List.of("alice", "bob", "charlie", "dave");
+        assertEquals(expectedUsernames, boardOrder1.stream().map(ScoreboardRowDTO::getUsername).toList());
+        assertEquals(expectedUsernames, boardOrder2.stream().map(ScoreboardRowDTO::getUsername).toList());
+
+        assertEquals(1, boardOrder1.get(0).getRank());
+        assertEquals(1, boardOrder1.get(1).getRank());
+        assertEquals(1, boardOrder1.get(2).getRank());
+        assertEquals(4, boardOrder1.get(3).getRank(), "Rank after a 3-way tie at #1 must be #4");
+    }
+
+    @Test
+    @DisplayName("Edge Case 9: Zero-submission contest problems are included when problem list is provided")
+    void testZeroSubmissionProblems_VisibleInAllRows() {
+        List<ProblemDTO> problems = List.of(
+                new ProblemDTO(1, "PROB_A", "Problem A", "Desc", 1000, 256),
+                new ProblemDTO(2, "PROB_B", "Problem B", "Desc", 1000, 256),
+                new ProblemDTO(3, "PROB_C", "Problem C", "Desc", 1000, 256)
+        );
+        List<SubmissionDTO> subs = List.of(
+                createSub(901, alice, "PROB_A", Verdict.AC, 12)
+        );
+
+        List<ScoreboardRowDTO> board = IcpcScoreboardCalculator.calculate(
+                List.of(alice, bob), subs, problems, contestStartTime);
+
+        assertEquals(2, board.size());
+        ScoreboardRowDTO aliceRow = board.get(0);
+        assertEquals(List.of("PROB_A", "PROB_B", "PROB_C"), List.copyOf(aliceRow.getProblemDetails().keySet()));
+        assertEquals("+ (12m)", aliceRow.getProblemDetails().get("PROB_A").getDisplayCell());
+        assertEquals(".", aliceRow.getProblemDetails().get("PROB_B").getDisplayCell());
+        assertEquals(".", aliceRow.getProblemDetails().get("PROB_C").getDisplayCell());
+
+        ScoreboardRowDTO bobRow = board.get(1);
+        assertEquals(List.of("PROB_A", "PROB_B", "PROB_C"), List.copyOf(bobRow.getProblemDetails().keySet()));
+        assertEquals(".", bobRow.getProblemDetails().get("PROB_A").getDisplayCell());
+        assertEquals(".", bobRow.getProblemDetails().get("PROB_B").getDisplayCell());
+        assertEquals(".", bobRow.getProblemDetails().get("PROB_C").getDisplayCell());
+    }
+
+    @Test
+    @DisplayName("Edge Case 10: Out-of-order submissions, PENDING/RUNNING states, and defensive null handling")
+    void testOutOfOrderSubmissions_PendingStateAndNullSafety() {
+        // Out-of-order submissions: AC at 20m appears BEFORE WA at 10m in input list
+        List<SubmissionDTO> subs = Arrays.asList(
+                null,
+                createSub(1003, alice, "P1", Verdict.WA, 30),  // After AC -> ignored
+                createSub(1002, alice, "P1", Verdict.AC, 20),  // AC after 1 WA -> 20 + 20 = 40m
+                createSub(1001, alice, "P1", Verdict.WA, 10),  // Before AC -> +20m penalty
+                createSub(1004, bob, "P1", Verdict.WA, 5),
+                createSub(1005, bob, "P1", Verdict.PENDING, 15),
+                createSub(1006, charlie, "P1", Verdict.AC, -5) // Before contest start -> clamped to 0m
+        );
+
+        List<ScoreboardRowDTO> board = IcpcScoreboardCalculator.calculate(
+                Arrays.asList(alice, bob, charlie, null), subs, null, contestStartTime);
+
+        assertEquals(3, board.size());
+
+        // Charlie: 1 solved, 0m penalty (clamped) -> Rank 1
+        assertEquals("charlie", board.get(0).getUsername());
+        assertEquals(0, board.get(0).getTotalPenaltyMinutes());
+
+        // Alice: 1 solved, 40m penalty (20m + 1*20m; post-AC WA ignored) -> Rank 2
+        assertEquals("alice", board.get(1).getUsername());
+        assertEquals(40, board.get(1).getTotalPenaltyMinutes());
+        assertEquals(1, board.get(1).getProblemDetails().get("P1").getFailedAttemptsBeforeAc());
+
+        // Bob: 0 solved, 1 WA + 1 PENDING -> "? (1)", 0 penalty -> Rank 3
+        assertEquals("bob", board.get(2).getUsername());
+        assertEquals(0, board.get(2).getSolvedCount());
+        assertEquals(0, board.get(2).getTotalPenaltyMinutes());
+        assertTrue(board.get(2).getProblemDetails().get("P1").isHasPending());
+        assertEquals("? (1)", board.get(2).getProblemDetails().get("P1").getDisplayCell());
     }
 }
 
