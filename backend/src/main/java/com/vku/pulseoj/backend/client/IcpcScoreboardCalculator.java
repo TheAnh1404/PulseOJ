@@ -1,6 +1,7 @@
 package com.vku.pulseoj.backend.client;
 
 import com.vku.pulseoj.common.dto.ContestantDTO;
+import com.vku.pulseoj.common.dto.ProblemDTO;
 import com.vku.pulseoj.common.dto.ScoreboardRowDTO;
 import com.vku.pulseoj.common.dto.ScoreboardRowDTO.ProblemScoreDetail;
 import com.vku.pulseoj.common.dto.SubmissionDTO;
@@ -10,16 +11,24 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
  * [TV3] ACM-ICPC Scoreboard Calculator.
- * Calculates solved problems, 20-minute penalty per rejected submission, and rankings.
+ * Calculates solved problems, 20-minute penalty per rejected submission, and deterministic rankings.
  */
 public class IcpcScoreboardCalculator {
 
     public static final int PENALTY_MINUTES_PER_REJECTED = 20;
+
+    private static final Comparator<ScoreboardRowDTO> SCOREBOARD_ROW_ORDER = Comparator
+            .comparingInt(ScoreboardRowDTO::getSolvedCount).reversed()
+            .thenComparingLong(ScoreboardRowDTO::getTotalPenaltyMinutes)
+            .thenComparing(row -> row.getUsername() != null ? row.getUsername().toLowerCase(Locale.ROOT) : "")
+            .thenComparing(ScoreboardRowDTO::getContestantId, Comparator.nullsLast(Comparator.naturalOrder()));
 
     /**
      * Computes the complete scoreboard given all contestants and submissions.
@@ -30,20 +39,43 @@ public class IcpcScoreboardCalculator {
      * @return Sorted list of ScoreboardRowDTO with assigned ranks
      */
     public static List<ScoreboardRowDTO> calculate(List<ContestantDTO> contestants,
-                                                  List<SubmissionDTO> submissions,
-                                                  long contestStartTimestamp) {
-        Map<Integer, ScoreboardRowDTO> rowMap = new HashMap<>();
+                                                   List<SubmissionDTO> submissions,
+                                                   long contestStartTimestamp) {
+        return calculate(contestants, submissions, Collections.emptyList(), contestStartTimestamp);
+    }
 
-        for (ContestantDTO c : contestants) {
+    /**
+     * Computes the complete scoreboard given contestants, submissions, and optional contest problems
+     * so problems with zero submissions are also represented in each row's problem details.
+     */
+    public static List<ScoreboardRowDTO> calculate(List<ContestantDTO> contestants,
+                                                   List<SubmissionDTO> submissions,
+                                                   List<ProblemDTO> problems,
+                                                   long contestStartTimestamp) {
+        List<ContestantDTO> safeContestants = contestants != null ? contestants : Collections.emptyList();
+        List<SubmissionDTO> safeSubmissions = submissions != null ? submissions : Collections.emptyList();
+        List<ProblemDTO> safeProblems = problems != null ? problems : Collections.emptyList();
+
+        Map<Integer, ScoreboardRowDTO> rowMap = new LinkedHashMap<>();
+        for (ContestantDTO c : safeContestants) {
+            if (c == null || c.getId() == null) {
+                continue;
+            }
             ScoreboardRowDTO row = new ScoreboardRowDTO(0, c.getId(), c.getUsername(), c.getFullName(), 0, 0);
             rowMap.put(c.getId(), row);
         }
 
-        // Sort submissions by submitted timestamp
-        List<SubmissionDTO> sortedSubmissions = new ArrayList<>(submissions);
-        sortedSubmissions.sort(Comparator.comparingLong(SubmissionDTO::getSubmittedAt));
+        List<SubmissionDTO> sortedSubmissions = new ArrayList<>();
+        for (SubmissionDTO s : safeSubmissions) {
+            if (s != null) {
+                sortedSubmissions.add(s);
+            }
+        }
+        sortedSubmissions.sort(
+                Comparator.comparingLong(SubmissionDTO::getSubmittedAt)
+                        .thenComparing(SubmissionDTO::getId, Comparator.nullsLast(Comparator.naturalOrder()))
+        );
 
-        // Track per-contestant, per-problem state
         // Key: contestantId -> (problemCode -> detail)
         Map<Integer, Map<String, ProblemScoreDetail>> tracker = new HashMap<>();
 
@@ -54,7 +86,7 @@ public class IcpcScoreboardCalculator {
             String pcode = sub.getProblemCode();
             if (pcode == null || pcode.isBlank()) continue;
 
-            Map<String, ProblemScoreDetail> userProblems = tracker.computeIfAbsent(cid, k -> new HashMap<>());
+            Map<String, ProblemScoreDetail> userProblems = tracker.computeIfAbsent(cid, k -> new LinkedHashMap<>());
             ProblemScoreDetail detail = userProblems.computeIfAbsent(pcode, k -> new ProblemScoreDetail(pcode, false, 0, 0, false));
 
             if (detail.isSolved()) {
@@ -80,7 +112,21 @@ public class IcpcScoreboardCalculator {
         // Aggregate totals for each contestant
         List<ScoreboardRowDTO> results = new ArrayList<>();
         for (ScoreboardRowDTO row : rowMap.values()) {
-            Map<String, ProblemScoreDetail> userProblems = tracker.getOrDefault(row.getContestantId(), Collections.emptyMap());
+            Map<String, ProblemScoreDetail> tracked = tracker.getOrDefault(row.getContestantId(), Collections.emptyMap());
+            Map<String, ProblemScoreDetail> userProblems = new LinkedHashMap<>();
+
+            // Seed known contest problems first so 0-submission problems remain visible
+            for (ProblemDTO problem : safeProblems) {
+                if (problem != null && problem.getCode() != null && !problem.getCode().isBlank()) {
+                    String pcode = problem.getCode();
+                    ProblemScoreDetail existing = tracked.get(pcode);
+                    userProblems.put(pcode, existing != null ? existing : new ProblemScoreDetail(pcode, false, 0, 0, false));
+                }
+            }
+            for (Map.Entry<String, ProblemScoreDetail> entry : tracked.entrySet()) {
+                userProblems.putIfAbsent(entry.getKey(), entry.getValue());
+            }
+
             row.setProblemDetails(userProblems);
 
             int solved = 0;
@@ -98,17 +144,16 @@ public class IcpcScoreboardCalculator {
             results.add(row);
         }
 
-        // Sort rows by ICPC rules: most solved first, then least penalty
-        Collections.sort(results);
+        // Sort rows deterministically by ICPC rules: most solved, least penalty, then username/id
+        results.sort(SCOREBOARD_ROW_ORDER);
 
         // Assign ranks (handles ties)
-        int currentRank = 1;
         for (int i = 0; i < results.size(); i++) {
             if (i > 0) {
                 ScoreboardRowDTO prev = results.get(i - 1);
                 ScoreboardRowDTO curr = results.get(i);
                 if (curr.getSolvedCount() == prev.getSolvedCount() &&
-                    curr.getTotalPenaltyMinutes() == prev.getTotalPenaltyMinutes()) {
+                        curr.getTotalPenaltyMinutes() == prev.getTotalPenaltyMinutes()) {
                     curr.setRank(prev.getRank());
                 } else {
                     curr.setRank(i + 1);

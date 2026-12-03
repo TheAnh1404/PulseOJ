@@ -19,7 +19,7 @@ public class ClientCallbackServiceImpl extends UnicastRemoteObject implements IC
 
     private static final Logger logger = LoggerFactory.getLogger(ClientCallbackServiceImpl.class);
 
-    private ClientUiListener uiListener;
+    private volatile ClientUiListener uiListener;
 
     public ClientCallbackServiceImpl() throws RemoteException {
         super();
@@ -31,35 +31,49 @@ public class ClientCallbackServiceImpl extends UnicastRemoteObject implements IC
 
     @Override
     public void onTestProgress(JudgeResultDTO result) throws RemoteException {
+        if (result == null) {
+            return;
+        }
         logger.debug("Received test progress callback: sub #{} test {}/{} -> {}",
                 result.getSubmissionId(), result.getCurrentTestIndex(), result.getTotalTests(), result.getVerdict());
-        if (uiListener != null) {
-            uiListener.onTestProgress(result);
+        ClientUiListener listener = this.uiListener;
+        if (listener != null) {
+            listener.onTestProgress(result);
         }
     }
 
     @Override
     public void onSubmissionFinalVerdict(SubmissionDTO submission) throws RemoteException {
+        if (submission == null) {
+            return;
+        }
         logger.info("Received final verdict callback for submission #{}: {}",
                 submission.getId(), submission.getVerdict());
-        if (uiListener != null) {
-            uiListener.onFinalVerdict(submission);
+        ClientUiListener listener = this.uiListener;
+        if (listener != null) {
+            listener.onFinalVerdict(submission);
         }
     }
 
     @Override
     public void onScoreboardUpdated(List<ScoreboardRowDTO> scoreboard) throws RemoteException {
-        logger.info("Received live scoreboard broadcast ({} entries)", scoreboard.size());
-        if (uiListener != null) {
-            uiListener.onScoreboardUpdated(scoreboard);
+        List<ScoreboardRowDTO> safeBoard = scoreboard != null ? scoreboard : List.of();
+        logger.info("Received live scoreboard broadcast ({} entries)", safeBoard.size());
+        ClientUiListener listener = this.uiListener;
+        if (listener != null) {
+            listener.onScoreboardUpdated(safeBoard);
         }
     }
 
     @Override
     public void onSystemBroadcast(String message) throws RemoteException {
+        if (message == null || message.isBlank()) {
+            return;
+        }
         logger.info("System broadcast received: {}", message);
-        if (uiListener != null) {
-            uiListener.onBroadcastMessage(message);
+        ClientUiListener listener = this.uiListener;
+        if (listener != null) {
+            listener.onBroadcastMessage(message);
         }
     }
 }
