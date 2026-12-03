@@ -6,8 +6,9 @@ import org.slf4j.LoggerFactory;
 
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
-import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -24,43 +25,80 @@ public class UdpDiscoveryServer implements Runnable {
 
     private final String masterLanIp;
     private final int masterRmiPort;
+    private final int listenPort;
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private DatagramSocket socket;
-    private Thread serverThread;
-    private ClusterMonitorListener monitorListener;
+    private final NetworkPacketLogger packetLogger = new NetworkPacketLogger();
+
+    private volatile DatagramSocket socket;
+    private volatile Thread serverThread;
 
     public UdpDiscoveryServer(String masterLanIp, int masterRmiPort) {
-        this.masterLanIp = masterLanIp;
+        this(masterLanIp, masterRmiPort, DISCOVERY_PORT);
+    }
+
+    public UdpDiscoveryServer(String masterLanIp, int masterRmiPort, int listenPort) {
+        this.masterLanIp = Objects.requireNonNull(masterLanIp, "masterLanIp must not be null");
         this.masterRmiPort = masterRmiPort;
+        this.listenPort = listenPort;
     }
 
     public void setMonitorListener(ClusterMonitorListener listener) {
-        this.monitorListener = listener;
+        this.packetLogger.setMonitorListener(listener);
+    }
+
+    public NetworkPacketLogger getPacketLogger() {
+        return packetLogger;
+    }
+
+    public int getBoundPort() {
+        DatagramSocket current = this.socket;
+        if (current != null && !current.isClosed()) {
+            return current.getLocalPort();
+        }
+        return listenPort;
     }
 
     public synchronized void start() {
         if (running.compareAndSet(false, true)) {
+            DatagramSocket boundSocket = null;
             try {
-                socket = new DatagramSocket(DISCOVERY_PORT);
-                socket.setBroadcast(true);
-                serverThread = new Thread(this, "UdpDiscoveryServer-Thread");
-                serverThread.setDaemon(true);
-                serverThread.start();
-                logger.info("UdpDiscoveryServer listening on UDP port {}", DISCOVERY_PORT);
+                boundSocket = new DatagramSocket(null);
+                boundSocket.setReuseAddress(true);
+                boundSocket.setBroadcast(true);
+                boundSocket.bind(new InetSocketAddress(listenPort));
+                this.socket = boundSocket;
+
+                Thread t = new Thread(this, "UdpDiscoveryServer-Thread");
+                t.setDaemon(true);
+                this.serverThread = t;
+                t.start();
+                logger.info("UdpDiscoveryServer listening on UDP port {}", boundSocket.getLocalPort());
             } catch (Exception e) {
-                logger.error("Failed to start UdpDiscoveryServer on port {}: {}", DISCOVERY_PORT, e.getMessage());
+                logger.error("Failed to start UdpDiscoveryServer on port {}: {}", listenPort, e.getMessage());
                 running.set(false);
+                closeQuietly(boundSocket);
+                this.socket = null;
+                this.serverThread = null;
             }
         }
     }
 
     public synchronized void stop() {
         running.set(false);
-        if (socket != null && !socket.isClosed()) {
-            socket.close();
-        }
-        if (serverThread != null) {
-            serverThread.interrupt();
+        closeQuietly(this.socket);
+        this.socket = null;
+
+        Thread t = this.serverThread;
+        this.serverThread = null;
+        if (t != null) {
+            t.interrupt();
+            if (!Thread.currentThread().equals(t)) {
+                try {
+                    t.join(1000);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
     }
 
@@ -68,23 +106,31 @@ public class UdpDiscoveryServer implements Runnable {
     public void run() {
         byte[] buffer = new byte[1024];
         while (running.get()) {
+            DatagramSocket activeSocket = this.socket;
+            if (activeSocket == null || activeSocket.isClosed()) {
+                break;
+            }
             try {
                 DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
-                socket.receive(packet);
+                activeSocket.receive(packet);
 
-                String message = new String(packet.getData(), 0, packet.getLength(), StandardCharsets.UTF_8).trim();
-                String senderHost = packet.getAddress().getHostAddress();
-
-                if (monitorListener != null) {
-                    monitorListener.onPacketLogged(new NetworkPacketLogDTO(
-                            "UDP-DISCOVERY",
-                            senderHost + ":" + packet.getPort(),
-                            masterLanIp + ":" + DISCOVERY_PORT,
-                            packet.getLength(),
-                            "Discovery Probe Received",
-                            message
-                    ));
+                if (packet.getAddress() == null) {
+                    continue;
                 }
+
+                String message = new String(packet.getData(), packet.getOffset(), packet.getLength(), StandardCharsets.UTF_8).trim();
+                String senderHost = packet.getAddress().getHostAddress();
+                int senderPort = packet.getPort();
+                int localPort = activeSocket.getLocalPort();
+
+                packetLogger.log(new NetworkPacketLogDTO(
+                        "UDP-DISCOVERY",
+                        senderHost + ":" + senderPort,
+                        masterLanIp + ":" + localPort,
+                        packet.getLength(),
+                        "Discovery Probe Received",
+                        message
+                ));
 
                 if (message.startsWith(MAGIC_REQUEST)) {
                     String responsePayload = MAGIC_RESPONSE_PREFIX + masterLanIp + "|" + masterRmiPort;
@@ -92,24 +138,40 @@ public class UdpDiscoveryServer implements Runnable {
 
                     DatagramPacket responsePacket = new DatagramPacket(
                             responseBytes, responseBytes.length,
-                            packet.getAddress(), packet.getPort()
+                            packet.getAddress(), senderPort
                     );
-                    socket.send(responsePacket);
-
-                    if (monitorListener != null) {
-                        monitorListener.onPacketLogged(new NetworkPacketLogDTO(
+                    try {
+                        activeSocket.send(responsePacket);
+                        packetLogger.log(new NetworkPacketLogDTO(
                                 "UDP-DISCOVERY",
-                                masterLanIp + ":" + DISCOVERY_PORT,
-                                senderHost + ":" + packet.getPort(),
+                                masterLanIp + ":" + localPort,
+                                senderHost + ":" + senderPort,
                                 responseBytes.length,
                                 "Discovery Response Sent",
                                 responsePayload
                         ));
+                    } catch (Exception sendEx) {
+                        if (running.get()) {
+                            logger.warn("Failed to send discovery response to {}:{}: {}",
+                                    senderHost, senderPort, sendEx.getMessage());
+                        }
                     }
                 }
             } catch (Exception e) {
-                if (!running.get()) break;
-                logger.debug("UdpDiscoveryServer receive error: {}", e.getMessage());
+                if (!running.get()) {
+                    break;
+                }
+                logger.debug("UdpDiscoveryServer receive error on port {}: {}", listenPort, e.getMessage());
+            }
+        }
+    }
+
+    private static void closeQuietly(DatagramSocket s) {
+        if (s != null && !s.isClosed()) {
+            try {
+                s.close();
+            } catch (Exception ignored) {
+                // Best-effort socket cleanup
             }
         }
     }
