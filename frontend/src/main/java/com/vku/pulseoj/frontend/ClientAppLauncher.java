@@ -14,6 +14,7 @@ import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.Font;
 import java.awt.Insets;
+import java.util.concurrent.TimeUnit;
 
 /**
  * [TV3] Contestant Client Application Entry Point.
@@ -66,7 +67,9 @@ public class ClientAppLauncher {
                     logger.info("PulseOJ Contestant Workspace UI started.");
                 } else {
                     logger.info("Contestant login cancelled. Exiting.");
-                    System.exit(0);
+                    controller.disconnectAsync()
+                            .orTimeout(1500, TimeUnit.MILLISECONDS)
+                            .whenComplete((v, ex) -> System.exit(0));
                 }
             } catch (Exception e) {
                 logger.error("Error launching Client Application: {}", e.getMessage(), e);

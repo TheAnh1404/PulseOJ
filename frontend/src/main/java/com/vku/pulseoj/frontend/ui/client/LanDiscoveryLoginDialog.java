@@ -16,6 +16,8 @@ import javax.swing.SwingUtilities;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Font;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 
 /**
  * [TV3] UDP Auto-Discovery & Contestant Authentication Dialog.
@@ -104,6 +106,7 @@ public class LanDiscoveryLoginDialog extends JDialog {
         // Event Handlers
         btnDiscover.addActionListener(e -> autoDiscover());
         btnLogin.addActionListener(e -> performLogin());
+        getRootPane().setDefaultButton(btnLogin);
     }
 
     private void autoDiscover() {
@@ -114,7 +117,7 @@ public class LanDiscoveryLoginDialog extends JDialog {
         controller.autoDiscoverMaster(2000).thenAccept(result -> {
             SwingUtilities.invokeLater(() -> {
                 btnDiscover.setEnabled(true);
-                if (result.found()) {
+                if (result != null && result.found()) {
                     txtHost.setText(result.masterHost());
                     txtPort.setText(String.valueOf(result.masterRmiPort()));
                     lblStatus.setText("[OK] Đã tìm thấy Master tại: " + result.masterHost() + ":" + result.masterRmiPort());
@@ -124,49 +127,111 @@ public class LanDiscoveryLoginDialog extends JDialog {
                     lblStatus.setForeground(new Color(220, 38, 38));
                 }
             });
+        }).exceptionally(ex -> {
+            String errMsg = unwrapMessage(ex);
+            SwingUtilities.invokeLater(() -> {
+                btnDiscover.setEnabled(true);
+                lblStatus.setText("× Lỗi quét LAN: " + errMsg);
+                lblStatus.setForeground(new Color(220, 38, 38));
+            });
+            return null;
         });
     }
 
     private void performLogin() {
         String host = txtHost.getText().trim();
-        int port = Integer.parseInt(txtPort.getText().trim());
+        String portStr = txtPort.getText().trim();
         String user = txtUsername.getText().trim();
         String pass = new String(txtPassword.getPassword());
 
+        if (host.isEmpty()) {
+            showValidationError("Vui lòng nhập địa chỉ IP máy chủ Master.");
+            txtHost.requestFocusInWindow();
+            return;
+        }
+
+        int port;
+        try {
+            port = Integer.parseInt(portStr);
+        } catch (NumberFormatException ex) {
+            showValidationError("Cổng RMI không hợp lệ. Vui lòng nhập số từ 1 đến 65535.");
+            txtPort.requestFocusInWindow();
+            return;
+        }
+        if (port < 1 || port > 65535) {
+            showValidationError("Cổng RMI phải nằm trong khoảng 1 đến 65535.");
+            txtPort.requestFocusInWindow();
+            return;
+        }
+
+        if (user.isEmpty()) {
+            showValidationError("Vui lòng nhập tên tài khoản thí sinh.");
+            txtUsername.requestFocusInWindow();
+            return;
+        }
+        if (pass.isEmpty()) {
+            showValidationError("Vui lòng nhập mật khẩu.");
+            txtPassword.requestFocusInWindow();
+            return;
+        }
+
         btnLogin.setEnabled(false);
+        btnDiscover.setEnabled(false);
         lblStatus.setText("► Đang kết nối tới Master RMI Server...");
         lblStatus.setForeground(new Color(37, 99, 235));
 
         controller.connectToMaster(host, port)
                 .thenCompose(connected -> {
-                    if (!connected) {
+                    if (!Boolean.TRUE.equals(connected)) {
                         throw new RuntimeException("Không thể kết nối tới Master RMI Server tại " + host + ":" + port);
                     }
                     SwingUtilities.invokeLater(() -> lblStatus.setText("► Đang xác thực tài khoản thí sinh..."));
                     return controller.loginAsync(user, pass);
                 })
                 .thenAccept(loginResp -> {
-                    SwingUtilities.invokeLater(() -> {
-                        btnLogin.setEnabled(true);
-                        if (loginResp.isSuccess()) {
+                    if (loginResp != null && loginResp.isSuccess()) {
+                        SwingUtilities.invokeLater(() -> {
+                            btnLogin.setEnabled(true);
+                            btnDiscover.setEnabled(true);
                             loggedIn = true;
                             dispose();
-                        } else {
-                            lblStatus.setText("× " + loginResp.getMessage());
+                        });
+                    } else {
+                        String msg = loginResp != null ? loginResp.getMessage() : "Đăng nhập thất bại.";
+                        controller.disconnectAsync().whenComplete((v, ignore) -> SwingUtilities.invokeLater(() -> {
+                            btnLogin.setEnabled(true);
+                            btnDiscover.setEnabled(true);
+                            lblStatus.setText("× " + msg);
                             lblStatus.setForeground(new Color(220, 38, 38));
-                            JOptionPane.showMessageDialog(this, loginResp.getMessage(), "Đăng Nhập Thất Bại", JOptionPane.ERROR_MESSAGE);
-                        }
-                    });
+                            JOptionPane.showMessageDialog(this, msg, "Đăng Nhập Thất Bại", JOptionPane.ERROR_MESSAGE);
+                        }));
+                    }
                 })
                 .exceptionally(ex -> {
-                    SwingUtilities.invokeLater(() -> {
+                    String errMsg = unwrapMessage(ex);
+                    controller.disconnectAsync().whenComplete((v, ignore) -> SwingUtilities.invokeLater(() -> {
                         btnLogin.setEnabled(true);
-                        lblStatus.setText("× Lỗi kết nối: " + ex.getMessage());
+                        btnDiscover.setEnabled(true);
+                        lblStatus.setText("× Lỗi kết nối: " + errMsg);
                         lblStatus.setForeground(new Color(220, 38, 38));
-                        JOptionPane.showMessageDialog(this, ex.getMessage(), "Lỗi Mạng", JOptionPane.ERROR_MESSAGE);
-                    });
+                        JOptionPane.showMessageDialog(this, errMsg, "Lỗi Mạng", JOptionPane.ERROR_MESSAGE);
+                    }));
                     return null;
                 });
+    }
+
+    private void showValidationError(String message) {
+        lblStatus.setText("[!] " + message);
+        lblStatus.setForeground(new Color(220, 38, 38));
+        JOptionPane.showMessageDialog(this, message, "Thông Tin Không Hợp Lệ", JOptionPane.WARNING_MESSAGE);
+    }
+
+    private static String unwrapMessage(Throwable ex) {
+        Throwable curr = ex;
+        while ((curr instanceof CompletionException || curr instanceof ExecutionException) && curr.getCause() != null) {
+            curr = curr.getCause();
+        }
+        return curr != null && curr.getMessage() != null ? curr.getMessage() : "Lỗi không xác định.";
     }
 
     public boolean isLoggedIn() {

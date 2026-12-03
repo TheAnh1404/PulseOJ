@@ -31,34 +31,64 @@ import javax.swing.JTabbedPane;
 import javax.swing.JTable;
 import javax.swing.JTextArea;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
+import javax.swing.table.TableCellRenderer;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * [TV3] Contestant Workspace Main Window.
  * Synchronized with Master modern FlatLightLaf design, Top Header Banner,
- * Pastel ICPC Verdict Badges, and Double-click Submission History Inspection Modal.
+ * Non-blocking Announcement Banner, Pastel ICPC Verdict Badges, and Draft Preservation.
  */
 public class ClientMainFrame extends JFrame implements ClientUiListener {
+
+    private static final int JUDGING_WATCHDOG_TIMEOUT_MS = 30_000;
+    private static final DateTimeFormatter CLOCK_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
 
     private final ClientBackendController controller;
     private final List<ProblemDTO> problemsList = new ArrayList<>();
     private final Map<Integer, SubmissionDTO> submissionHistoryCache = new ConcurrentHashMap<>();
-    private ProblemDTO currentProblem;
+    private final Set<Integer> completedSubmissionIds = ConcurrentHashMap.newKeySet();
+    private final Map<String, String> codeDraftCache = new ConcurrentHashMap<>();
+    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
 
-    // Header Chips
+    private ProblemDTO currentProblem;
+    private String activeProblemKey;
+    private Language activeLanguage = Language.JAVA;
+    private boolean suppressSelectionEvents = false;
+
+    private Integer activeSubmissionId;
+    private Integer lastProgressSubmissionId;
+    private final Timer judgingWatchdogTimer;
+
+    // Header Chips & Reconnect
     private final JLabel lblContestantChip = new JLabel();
-    private final JLabel lblConnectionChip = new JLabel("● RMI Callback: ĐÃ KẾT NỐI");
+    private final JLabel lblConnectionChip = new JLabel();
+    private final JButton btnReconnect = new JButton("Kết nối lại");
+
+    // Non-blocking Teacher Announcement Banner
+    private final JPanel announcementBanner = new JPanel(new MigLayout("insets 8 18 8 18, fillx", "[][grow][]", "[]"));
+    private final JLabel lblAnnouncementText = new JLabel();
+    private final JButton btnDismissAnnouncement = new JButton("× Đóng");
 
     // Column 1: Problem Browser
     private final JComboBox<String> cbProblems = new JComboBox<>();
@@ -89,14 +119,24 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
         super("PulseOJ — Không Gian Làm Bài Thí Sinh (" +
                 (controller.getCurrentContestant() != null ? controller.getCurrentContestant().getFullName() : "Contestant") + ")");
         this.controller = controller;
-        this.controller.setUiListener(this);
 
-        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                shutdownGracefully();
+            }
+        });
         setSize(1280, 820);
         setMinimumSize(new Dimension(1020, 660));
         setLocationRelativeTo(null);
 
-        // 0. Top Header Banner (Synchronized with MasterMainFrame)
+        this.judgingWatchdogTimer = new Timer(JUDGING_WATCHDOG_TIMEOUT_MS, e -> onJudgingWatchdogExpired());
+        this.judgingWatchdogTimer.setRepeats(false);
+
+        // 0. Top Header Banner + Non-blocking Announcement Banner
+        JPanel northContainer = new JPanel(new BorderLayout());
+
         JPanel headerBanner = new JPanel(new MigLayout("insets 12 18 12 18, fillx", "[grow][]", "[]"));
         headerBanner.setBackground(Color.WHITE);
         headerBanner.setBorder(BorderFactory.createMatteBorder(0, 0, 1, 0, new Color(226, 232, 240)));
@@ -117,7 +157,7 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
         titleBlock.add(lblAppSubtitle);
         headerBanner.add(titleBlock, "align left");
 
-        JPanel chipsPanel = new JPanel(new MigLayout("insets 0, gap 10", "[][]", "[]"));
+        JPanel chipsPanel = new JPanel(new MigLayout("insets 0, gap 10", "[][][]", "[]"));
         chipsPanel.setBackground(Color.WHITE);
 
         ContestantDTO c = controller.getCurrentContestant();
@@ -132,11 +172,39 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
         ));
         lblContestantChip.setFont(new Font("Segoe UI", Font.BOLD, 12));
 
-        styleConnectionChip(true);
+        btnReconnect.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        btnReconnect.setBackground(new Color(37, 99, 235));
+        btnReconnect.setForeground(Color.WHITE);
+        btnReconnect.setFocusable(false);
+        btnReconnect.addActionListener(e -> reconnectToMasterAsync());
+
+        styleConnectionChip(controller.isConnected() && controller.isCallbackRegistered());
 
         chipsPanel.add(lblContestantChip);
         chipsPanel.add(lblConnectionChip);
+        chipsPanel.add(btnReconnect, "hidemode 3");
         headerBanner.add(chipsPanel, "align right");
+
+        // Announcement banner (hidden until teacher broadcasts)
+        announcementBanner.setBackground(new Color(254, 243, 199));
+        announcementBanner.setBorder(BorderFactory.createMatteBorder(0, 0, 1, 0, new Color(245, 158, 11)));
+        JLabel lblAnnouncementBadge = new JLabel("[THÔNG BÁO PHÒNG THI]");
+        lblAnnouncementBadge.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        lblAnnouncementBadge.setForeground(new Color(146, 64, 14));
+        lblAnnouncementText.setFont(new Font("Segoe UI", Font.BOLD, 13));
+        lblAnnouncementText.setForeground(new Color(120, 53, 15));
+        btnDismissAnnouncement.setFont(new Font("Segoe UI", Font.BOLD, 11));
+        btnDismissAnnouncement.setBackground(new Color(253, 230, 138));
+        btnDismissAnnouncement.setForeground(new Color(120, 53, 15));
+        btnDismissAnnouncement.setFocusable(false);
+        btnDismissAnnouncement.addActionListener(e -> announcementBanner.setVisible(false));
+        announcementBanner.add(lblAnnouncementBadge);
+        announcementBanner.add(lblAnnouncementText, "growx");
+        announcementBanner.add(btnDismissAnnouncement, "align right");
+        announcementBanner.setVisible(false);
+
+        northContainer.add(headerBanner, BorderLayout.NORTH);
+        northContainer.add(announcementBanner, BorderLayout.SOUTH);
 
         // 1. Column 1: Problem Panel
         JPanel col1 = new JPanel(new BorderLayout(6, 6));
@@ -171,8 +239,11 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
             @Override public boolean isCellEditable(int r, int c) { return false; }
         };
         sampleTestsTable = new JTable(sampleTestsModel);
-        sampleTestsTable.setRowHeight(26);
+        sampleTestsTable.setRowHeight(32);
         sampleTestsTable.getColumnModel().getColumn(0).setMaxWidth(45);
+        MultiLineCellRenderer sampleRenderer = new MultiLineCellRenderer();
+        sampleTestsTable.getColumnModel().getColumn(1).setCellRenderer(sampleRenderer);
+        sampleTestsTable.getColumnModel().getColumn(2).setCellRenderer(sampleRenderer);
         JScrollPane sampleScroll = new JScrollPane(sampleTestsTable);
         sampleScroll.setBorder(BorderFactory.createTitledBorder("Bộ Test Mẫu (Sample Test Cases)"));
         sampleScroll.setPreferredSize(new Dimension(360, 175));
@@ -198,6 +269,7 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
         codeEditor.setCodeFoldingEnabled(true);
         codeEditor.setAntiAliasingEnabled(true);
         codeEditor.setFont(new Font("Consolas", Font.PLAIN, 14));
+        codeEditor.setText(getTemplateCode(Language.JAVA));
         col2.add(new RTextScrollPane(codeEditor), BorderLayout.CENTER);
 
         JPanel submitBar = new JPanel(new MigLayout("insets 8, gap 10, fillx", "[grow]", "[]"));
@@ -248,8 +320,10 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
                 if (e.getClickCount() == 2) {
                     int row = historyTable.getSelectedRow();
                     if (row >= 0) {
-                        int subId = (int) historyModel.getValueAt(row, 0);
-                        showSubmissionDetailsDialog(subId);
+                        Object idVal = historyModel.getValueAt(row, 0);
+                        if (idVal instanceof Number num) {
+                            showSubmissionDetailsDialog(num.intValue());
+                        }
                     }
                 }
             }
@@ -278,18 +352,62 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
         mainTabs.addTab("Bảng Xếp Hạng Trực Tiếp (ACM-ICPC)", scoreboardPanel);
 
         setLayout(new BorderLayout());
-        add(headerBanner, BorderLayout.NORTH);
+        add(northContainer, BorderLayout.NORTH);
         add(mainTabs, BorderLayout.CENTER);
 
         // Event Listeners
-        cbProblems.addActionListener(e -> onProblemSelectionChanged());
-        cbLanguage.addActionListener(e -> onLanguageChanged());
-        btnResetCode.addActionListener(e -> resetTemplateCode());
+        cbProblems.addActionListener(e -> {
+            if (!suppressSelectionEvents) {
+                onProblemSelectionChanged();
+            }
+        });
+        cbLanguage.addActionListener(e -> {
+            if (!suppressSelectionEvents) {
+                onLanguageChanged();
+            }
+        });
+        btnResetCode.addActionListener(e -> resetTemplateCode(true));
         btnSubmit.addActionListener(e -> submitCurrentCode());
+
+        // Register UI listener AFTER all UI components (including scoreboardPanel) are initialized
+        this.controller.setUiListener(this);
 
         // Initial Data Fetch
         loadProblemsAsync();
         refreshHistoryAsync();
+    }
+
+    private void shutdownGracefully() {
+        if (!shuttingDown.compareAndSet(false, true)) {
+            return;
+        }
+        judgingWatchdogTimer.stop();
+        controller.disconnectAsync()
+                .orTimeout(1500, TimeUnit.MILLISECONDS)
+                .whenComplete((v, ex) -> SwingUtilities.invokeLater(() -> {
+                    dispose();
+                    System.exit(0);
+                }));
+    }
+
+    private void reconnectToMasterAsync() {
+        btnReconnect.setEnabled(false);
+        lblLiveVerdict.setText("► Đang thử kết nối lại tới Master RMI Server...");
+        lblLiveVerdict.setForeground(new Color(37, 99, 235));
+
+        controller.reconnectAsync().whenComplete((ok, ex) -> SwingUtilities.invokeLater(() -> {
+            btnReconnect.setEnabled(true);
+            if (Boolean.TRUE.equals(ok)) {
+                lblLiveVerdict.setText("[OK] Đã khôi phục kết nối RMI Callback tới Master.");
+                lblLiveVerdict.setForeground(new Color(5, 150, 105));
+                loadProblemsAsync();
+                refreshHistoryAsync();
+                scoreboardPanel.refreshScoreboardAsync();
+            } else {
+                lblLiveVerdict.setText("× Không thể kết nối lại Master.");
+                lblLiveVerdict.setForeground(new Color(220, 38, 38));
+            }
+        }));
     }
 
     private void styleConnectionChip(boolean connected) {
@@ -303,6 +421,7 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
                     BorderFactory.createLineBorder(new Color(167, 243, 208), 1),
                     BorderFactory.createEmptyBorder(6, 12, 6, 12)
             ));
+            btnReconnect.setVisible(false);
         } else {
             lblConnectionChip.setText("× RMI Callback: MẤT KẾT NỐI");
             lblConnectionChip.setBackground(new Color(254, 242, 242));
@@ -311,70 +430,179 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
                     BorderFactory.createLineBorder(new Color(254, 202, 202), 1),
                     BorderFactory.createEmptyBorder(6, 12, 6, 12)
             ));
+            btnReconnect.setVisible(true);
         }
     }
 
     private void loadProblemsAsync() {
-        controller.fetchProblemsAsync().thenAccept(list -> {
-            SwingUtilities.invokeLater(() -> {
-                problemsList.clear();
+        controller.fetchProblemsAsync().thenAccept(list -> SwingUtilities.invokeLater(() -> {
+            if ((list == null || list.isEmpty()) && !problemsList.isEmpty() && !controller.isConnected()) {
+                return;
+            }
+            saveCurrentDraft();
+            String previousKey = activeProblemKey;
+
+            problemsList.clear();
+            if (list != null) {
                 problemsList.addAll(list);
+            }
 
-                DefaultComboBoxModel<String> model = new DefaultComboBoxModel<>();
-                for (ProblemDTO p : problemsList) {
-                    model.addElement(p.getCode() + " — " + p.getTitle());
+            List<String> codes = new ArrayList<>();
+            DefaultComboBoxModel<String> model = new DefaultComboBoxModel<>();
+            int restoreIndex = 0;
+            for (int i = 0; i < problemsList.size(); i++) {
+                ProblemDTO p = problemsList.get(i);
+                model.addElement(p.getCode() + " — " + p.getTitle());
+                if (p.getCode() != null && !p.getCode().isBlank()) {
+                    codes.add(p.getCode());
                 }
+                if (previousKey != null && previousKey.equals(problemKey(p))) {
+                    restoreIndex = i;
+                }
+            }
+
+            scoreboardPanel.setContestProblemCodes(codes);
+
+            suppressSelectionEvents = true;
+            try {
                 cbProblems.setModel(model);
-
                 if (!problemsList.isEmpty()) {
-                    cbProblems.setSelectedIndex(0);
-                    onProblemSelectionChanged();
+                    cbProblems.setSelectedIndex(restoreIndex);
                 }
+            } finally {
+                suppressSelectionEvents = false;
+            }
+
+            if (!problemsList.isEmpty()) {
+                displayProblemAtIndex(restoreIndex);
+            }
+        })).exceptionally(ex -> {
+            SwingUtilities.invokeLater(() -> {
+                lblLiveVerdict.setText("× Không thể tải danh sách đề bài: " + ex.getMessage());
+                lblLiveVerdict.setForeground(new Color(220, 38, 38));
             });
+            return null;
         });
     }
 
     private void onProblemSelectionChanged() {
+        saveCurrentDraft();
         int idx = cbProblems.getSelectedIndex();
+        displayProblemAtIndex(idx);
+    }
+
+    private void displayProblemAtIndex(int idx) {
         if (idx < 0 || idx >= problemsList.size()) return;
 
         currentProblem = problemsList.get(idx);
+        activeProblemKey = problemKey(currentProblem);
+
         lblProblemTitle.setText("♦ [" + currentProblem.getCode() + "] " + currentProblem.getTitle());
         lblProblemLimits.setText(String.format("Giới hạn thời gian: %d ms  |  Giới hạn bộ nhớ: %d MB",
                 currentProblem.getTimeLimitMs(), currentProblem.getMemoryLimitMb()));
-        txtDescription.setText(currentProblem.getDescription());
+        txtDescription.setText(currentProblem.getDescription() != null ? currentProblem.getDescription() : "");
+        txtDescription.setCaretPosition(0);
 
         sampleTestsModel.setRowCount(0);
-        for (TestCaseDTO tc : currentProblem.getTestCases()) {
-            if (tc.isSample()) {
-                sampleTestsModel.addRow(new Object[]{
-                        tc.getTestOrder(),
-                        tc.getInputData().replace("\n", " "),
-                        tc.getExpectedOutput().replace("\n", " ")
-                });
+        List<TestCaseDTO> testCases = currentProblem.getTestCases();
+        if (testCases != null) {
+            for (TestCaseDTO tc : testCases) {
+                if (tc != null && tc.isSample()) {
+                    sampleTestsModel.addRow(new Object[]{
+                            tc.getTestOrder(),
+                            tc.getInputData() != null ? tc.getInputData() : "",
+                            tc.getExpectedOutput() != null ? tc.getExpectedOutput() : ""
+                    });
+                }
             }
         }
+        adjustSampleRowHeights();
 
-        resetTemplateCode();
+        Language lang = (Language) cbLanguage.getSelectedItem();
+        if (lang == null) {
+            lang = Language.JAVA;
+        }
+        activeLanguage = lang;
+        loadDraftOrTemplate(activeProblemKey, lang);
     }
 
     private void onLanguageChanged() {
+        saveCurrentDraft();
         Language lang = (Language) cbLanguage.getSelectedItem();
         if (lang == null) return;
 
+        applySyntaxStyle(lang);
+        activeLanguage = lang;
+        loadDraftOrTemplate(activeProblemKey, lang);
+    }
+
+    private void applySyntaxStyle(Language lang) {
         switch (lang) {
             case JAVA -> codeEditor.setSyntaxEditingStyle(SyntaxConstants.SYNTAX_STYLE_JAVA);
             case CPP -> codeEditor.setSyntaxEditingStyle(SyntaxConstants.SYNTAX_STYLE_CPLUSPLUS);
             case PYTHON -> codeEditor.setSyntaxEditingStyle(SyntaxConstants.SYNTAX_STYLE_PYTHON);
         }
-        resetTemplateCode();
     }
 
-    private void resetTemplateCode() {
+    private void saveCurrentDraft() {
+        if (activeProblemKey != null && activeLanguage != null) {
+            codeDraftCache.put(draftCacheKey(activeProblemKey, activeLanguage), codeEditor.getText());
+        }
+    }
+
+    private void loadDraftOrTemplate(String problemKey, Language lang) {
+        String cached = (problemKey != null && lang != null)
+                ? codeDraftCache.get(draftCacheKey(problemKey, lang))
+                : null;
+        if (cached != null) {
+            if (!cached.equals(codeEditor.getText())) {
+                codeEditor.setText(cached);
+                codeEditor.setCaretPosition(0);
+            }
+        } else {
+            codeEditor.setText(getTemplateCode(lang));
+            codeEditor.setCaretPosition(0);
+        }
+    }
+
+    private static String problemKey(ProblemDTO p) {
+        if (p == null) return null;
+        if (p.getId() != null) return "id:" + p.getId();
+        return "code:" + Objects.toString(p.getCode(), "");
+    }
+
+    private static String draftCacheKey(String problemKey, Language lang) {
+        return problemKey + "::" + lang.name();
+    }
+
+    private void resetTemplateCode(boolean confirmIfEdited) {
         Language lang = (Language) cbLanguage.getSelectedItem();
         if (lang == null) return;
 
-        String template = switch (lang) {
+        String template = getTemplateCode(lang);
+        String current = codeEditor.getText();
+        if (confirmIfEdited && current != null && !current.isBlank() && !current.equals(template)) {
+            int choice = JOptionPane.showConfirmDialog(
+                    this,
+                    "Bạn có chắc muốn khôi phục code mẫu mặc định cho ngôn ngữ " + lang + "?\nMã nguồn đang soạn cho bài này sẽ bị ghi đè.",
+                    "Xác Nhận Khôi Phục Code Mẫu",
+                    JOptionPane.YES_NO_OPTION,
+                    JOptionPane.QUESTION_MESSAGE
+            );
+            if (choice != JOptionPane.YES_OPTION) {
+                return;
+            }
+        }
+
+        codeEditor.setText(template);
+        codeEditor.setCaretPosition(0);
+        if (activeProblemKey != null) {
+            codeDraftCache.put(draftCacheKey(activeProblemKey, lang), template);
+        }
+    }
+
+    private String getTemplateCode(Language lang) {
+        return switch (lang) {
             case JAVA -> """
                     import java.util.Scanner;
 
@@ -417,7 +645,21 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
                         main()
                     """;
         };
-        codeEditor.setText(template);
+    }
+
+    private void adjustSampleRowHeights() {
+        for (int row = 0; row < sampleTestsTable.getRowCount(); row++) {
+            int maxLines = 1;
+            for (int col = 1; col <= 2; col++) {
+                Object val = sampleTestsModel.getValueAt(row, col);
+                if (val != null) {
+                    String s = val.toString();
+                    int lines = s.split("\r?\n", -1).length;
+                    maxLines = Math.max(maxLines, Math.min(lines, 6));
+                }
+            }
+            sampleTestsTable.setRowHeight(row, Math.max(28, maxLines * 18 + 10));
+        }
     }
 
     private void submitCurrentCode() {
@@ -426,50 +668,107 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
             return;
         }
 
-        String sourceCode = codeEditor.getText().trim();
-        if (sourceCode.isEmpty()) {
+        // Preserve leading indentation (critical for Python) while rejecting blank submissions
+        String sourceCode = codeEditor.getText();
+        if (sourceCode == null || sourceCode.isBlank()) {
             JOptionPane.showMessageDialog(this, "Không thể nộp mã nguồn trống.", "Cảnh Báo", JOptionPane.WARNING_MESSAGE);
             return;
         }
 
+        saveCurrentDraft();
         Language lang = (Language) cbLanguage.getSelectedItem();
+        if (lang == null) {
+            lang = Language.JAVA;
+        }
+
         btnSubmit.setEnabled(false);
+        activeSubmissionId = null;
+        lastProgressSubmissionId = null;
         testProgressModel.setRowCount(0);
         lblLiveVerdict.setText("► Đang gửi bài nộp lên hàng đợi Master...");
         lblLiveVerdict.setForeground(new Color(217, 119, 6));
         pbJudging.setValue(0);
         pbJudging.setString("Đang xếp hàng đợi (Queued)...");
+        judgingWatchdogTimer.restart();
 
         controller.submitSolutionAsync(currentProblem, lang, sourceCode)
                 .thenAccept(sub -> {
-                    submissionHistoryCache.put(sub.getId(), sub);
+                    if (sub == null || sub.getId() == null) {
+                        SwingUtilities.invokeLater(() -> {
+                            judgingWatchdogTimer.stop();
+                            activeSubmissionId = null;
+                            btnSubmit.setEnabled(true);
+                            lblLiveVerdict.setText("× Lỗi nộp bài: Phản hồi từ Master không hợp lệ.");
+                            lblLiveVerdict.setForeground(new Color(220, 38, 38));
+                        });
+                        return;
+                    }
+                    submissionHistoryCache.putIfAbsent(sub.getId(), sub);
                     SwingUtilities.invokeLater(() -> {
+                        if (completedSubmissionIds.contains(sub.getId())) {
+                            refreshHistoryAsync();
+                            return;
+                        }
+                        activeSubmissionId = sub.getId();
+                        judgingWatchdogTimer.restart();
                         lblLiveVerdict.setText(String.format("► Bài nộp #%d đã vào hàng đợi. Đang chờ máy chấm Worker...", sub.getId()));
                         refreshHistoryAsync();
                     });
                 })
                 .exceptionally(ex -> {
                     SwingUtilities.invokeLater(() -> {
+                        judgingWatchdogTimer.stop();
+                        activeSubmissionId = null;
                         btnSubmit.setEnabled(true);
                         lblLiveVerdict.setText("× Lỗi nộp bài: " + ex.getMessage());
                         lblLiveVerdict.setForeground(new Color(220, 38, 38));
+                        pbJudging.setString("Nộp bài thất bại");
                     });
                     return null;
                 });
     }
 
+    private void onJudgingWatchdogExpired() {
+        Integer pendingSubId = activeSubmissionId;
+        if (pendingSubId == null) {
+            btnSubmit.setEnabled(true);
+            return;
+        }
+
+        controller.recoverSubmissionStatusAsync(pendingSubId).whenComplete((recovered, ex) -> SwingUtilities.invokeLater(() -> {
+            if (!pendingSubId.equals(activeSubmissionId)) {
+                return;
+            }
+            if (recovered != null && recovered.getVerdict() != null
+                    && recovered.getVerdict() != Verdict.PENDING
+                    && recovered.getVerdict() != Verdict.RUNNING) {
+                onFinalVerdict(recovered);
+                return;
+            }
+            btnSubmit.setEnabled(true);
+            activeSubmissionId = null;
+            if (controller.isConnected()) {
+                lblLiveVerdict.setText(String.format("[!] Quá thời gian chờ phản hồi bài #%d. Bạn có thể kiểm tra lịch sử hoặc nộp lại.", pendingSubId));
+                lblLiveVerdict.setForeground(new Color(180, 83, 9));
+            }
+        }));
+    }
+
     private void refreshHistoryAsync() {
-        controller.fetchSubmissionHistoryAsync().thenAccept(list -> {
-            SwingUtilities.invokeLater(() -> {
-                historyModel.setRowCount(0);
-                for (SubmissionDTO s : list) {
-                    submissionHistoryCache.put(s.getId(), s);
-                    historyModel.addRow(new Object[]{
-                            s.getId(), s.getProblemCode(), s.getVerdict().name(), s.getExecutionTimeMs()
-                    });
-                }
-            });
-        });
+        controller.fetchSubmissionHistoryAsync().thenAccept(list -> SwingUtilities.invokeLater(() -> {
+            historyModel.setRowCount(0);
+            if (list == null) return;
+            for (SubmissionDTO s : list) {
+                if (s == null || s.getId() == null) continue;
+                submissionHistoryCache.put(s.getId(), s);
+                historyModel.addRow(new Object[]{
+                        s.getId(),
+                        s.getProblemCode(),
+                        s.getVerdict() != null ? s.getVerdict().name() : Verdict.PENDING.name(),
+                        s.getExecutionTimeMs()
+                });
+            }
+        })).exceptionally(ex -> null);
     }
 
     private void showSubmissionDetailsDialog(int submissionId) {
@@ -527,9 +826,7 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
         btnLoadToEditor.setBackground(new Color(37, 99, 235));
         btnLoadToEditor.setForeground(Color.WHITE);
         btnLoadToEditor.addActionListener(ev -> {
-            if (sub.getSourceCode() != null) {
-                codeEditor.setText(sub.getSourceCode());
-            }
+            loadSubmissionIntoEditor(sub);
             dialog.dispose();
         });
 
@@ -542,6 +839,76 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
         dialog.add(south, BorderLayout.SOUTH);
 
         dialog.setVisible(true);
+    }
+
+    private void loadSubmissionIntoEditor(SubmissionDTO sub) {
+        if (sub == null) return;
+        saveCurrentDraft();
+
+        int targetProblemIdx = -1;
+        for (int i = 0; i < problemsList.size(); i++) {
+            ProblemDTO p = problemsList.get(i);
+            boolean idMatch = sub.getProblemId() != null && sub.getProblemId().equals(p.getId());
+            boolean codeMatch = sub.getProblemCode() != null && sub.getProblemCode().equals(p.getCode());
+            if (idMatch || codeMatch) {
+                targetProblemIdx = i;
+                break;
+            }
+        }
+
+        Language targetLang = sub.getLanguage() != null ? sub.getLanguage() : activeLanguage;
+        String targetCode = sub.getSourceCode() != null ? sub.getSourceCode() : "";
+
+        suppressSelectionEvents = true;
+        try {
+            if (targetProblemIdx >= 0) {
+                cbProblems.setSelectedIndex(targetProblemIdx);
+            }
+            if (targetLang != null) {
+                cbLanguage.setSelectedItem(targetLang);
+                applySyntaxStyle(targetLang);
+                activeLanguage = targetLang;
+            }
+        } finally {
+            suppressSelectionEvents = false;
+        }
+
+        if (targetProblemIdx >= 0) {
+            displayProblemAtIndex(targetProblemIdx);
+        }
+        codeEditor.setText(targetCode);
+        codeEditor.setCaretPosition(0);
+        if (activeProblemKey != null && activeLanguage != null) {
+            codeDraftCache.put(draftCacheKey(activeProblemKey, activeLanguage), targetCode);
+        }
+    }
+
+    /**
+     * Multi-line cell renderer for sample test inputs and expected outputs.
+     */
+    private static class MultiLineCellRenderer extends JTextArea implements TableCellRenderer {
+        MultiLineCellRenderer() {
+            setLineWrap(true);
+            setWrapStyleWord(true);
+            setOpaque(true);
+            setFont(new Font("Consolas", Font.PLAIN, 12));
+            setBorder(BorderFactory.createEmptyBorder(4, 6, 4, 6));
+        }
+
+        @Override
+        public Component getTableCellRendererComponent(JTable table, Object value,
+                                                       boolean isSelected, boolean hasFocus,
+                                                       int row, int column) {
+            setText(value != null ? value.toString() : "");
+            if (isSelected) {
+                setBackground(table.getSelectionBackground());
+                setForeground(table.getSelectionForeground());
+            } else {
+                setBackground(table.getBackground());
+                setForeground(table.getForeground());
+            }
+            return this;
+        }
     }
 
     /**
@@ -589,39 +956,71 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
 
     @Override
     public void onTestProgress(JudgeResultDTO result) {
+        if (result == null) return;
         SwingUtilities.invokeLater(() -> {
-            if (result.getCurrentTestIndex() <= 1) {
+            judgingWatchdogTimer.restart();
+
+            boolean isNewSub = result.getSubmissionId() != null
+                    && !result.getSubmissionId().equals(lastProgressSubmissionId);
+            if (isNewSub || result.getCurrentTestIndex() <= 1) {
                 testProgressModel.setRowCount(0);
             }
-            int total = Math.max(1, result.getTotalTests());
-            int percent = (int) (((double) result.getCurrentTestIndex() / total) * 100);
-            pbJudging.setValue(percent);
-            pbJudging.setString(String.format("Đang chấm Test %d/%d (%d%%)", result.getCurrentTestIndex(), result.getTotalTests(), percent));
+            lastProgressSubmissionId = result.getSubmissionId();
 
-            testProgressModel.addRow(new Object[]{
-                    "Test #" + result.getCurrentTestIndex(),
-                    result.getVerdict().name(),
-                    result.getExecutionTimeMs()
-            });
-
+            Verdict verdict = result.getVerdict();
+            String verdictName = verdict != null ? verdict.name() : "---";
             String workerTag = (result.getWorkerId() != null && !result.getWorkerId().isBlank())
                     ? " [" + result.getWorkerId() + "]"
                     : "";
+
+            // Compile error or pre-test stage (index 0) should not insert a fake "Test #0" row
+            if (result.getCurrentTestIndex() <= 0 || verdict == Verdict.CE) {
+                pbJudging.setValue(verdict == Verdict.CE ? 100 : 0);
+                pbJudging.setString(verdict == Verdict.CE ? "Lỗi biên dịch (CE)" : "Đang chuẩn bị biên dịch...");
+                lblLiveVerdict.setText(String.format("► Bài #%d — %s%s",
+                        result.getSubmissionId(),
+                        verdict == Verdict.CE ? "Lỗi biên dịch (CE)" : verdictName,
+                        workerTag));
+                lblLiveVerdict.setForeground(verdict == Verdict.CE ? new Color(220, 38, 38) : new Color(37, 99, 235));
+                return;
+            }
+
+            int total = Math.max(1, result.getTotalTests());
+            int percent = Math.min(100, Math.max(0, (int) (((double) result.getCurrentTestIndex() / total) * 100)));
+            pbJudging.setValue(percent);
+            pbJudging.setString(String.format("Đang chấm Test %d/%d (%d%%)",
+                    result.getCurrentTestIndex(), result.getTotalTests(), percent));
+
+            testProgressModel.addRow(new Object[]{
+                    "Test #" + result.getCurrentTestIndex(),
+                    verdictName,
+                    result.getExecutionTimeMs()
+            });
+
             lblLiveVerdict.setText(String.format("► Bài #%d — Test %d/%d → %s%s",
-                    result.getSubmissionId(), result.getCurrentTestIndex(), result.getTotalTests(), result.getVerdict(), workerTag));
+                    result.getSubmissionId(), result.getCurrentTestIndex(), result.getTotalTests(), verdictName, workerTag));
             lblLiveVerdict.setForeground(new Color(37, 99, 235));
         });
     }
 
     @Override
     public void onFinalVerdict(SubmissionDTO submission) {
-        submissionHistoryCache.put(submission.getId(), submission);
+        if (submission == null) return;
+        if (submission.getId() != null) {
+            completedSubmissionIds.add(submission.getId());
+            submissionHistoryCache.put(submission.getId(), submission);
+        }
         SwingUtilities.invokeLater(() -> {
-            btnSubmit.setEnabled(true);
-            pbJudging.setValue(100);
-            pbJudging.setString("Kết quả cuối: " + submission.getVerdict().name());
+            if (activeSubmissionId == null || activeSubmissionId.equals(submission.getId())) {
+                judgingWatchdogTimer.stop();
+                activeSubmissionId = null;
+                btnSubmit.setEnabled(true);
+            }
 
-            Verdict v = submission.getVerdict();
+            Verdict v = submission.getVerdict() != null ? submission.getVerdict() : Verdict.RE;
+            pbJudging.setValue(100);
+            pbJudging.setString("Kết quả cuối: " + v.name());
+
             lblLiveVerdict.setText(String.format("[OK] Bài #%d: %s (%s) — %d ms",
                     submission.getId(), v.name(), v.getDescription(), submission.getExecutionTimeMs()));
 
@@ -637,13 +1036,21 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
 
     @Override
     public void onScoreboardUpdated(List<ScoreboardRowDTO> scoreboard) {
-        scoreboardPanel.updateScoreboard(scoreboard);
+        if (scoreboardPanel != null) {
+            scoreboardPanel.updateScoreboard(scoreboard);
+        }
     }
 
     @Override
     public void onBroadcastMessage(String message) {
+        if (message == null || message.isBlank()) return;
         SwingUtilities.invokeLater(() -> {
-            JOptionPane.showMessageDialog(this, message, "[!] Thông Báo Hệ Thống Từ Giáo Viên", JOptionPane.INFORMATION_MESSAGE);
+            String timeTag = LocalTime.now().format(CLOCK_FMT);
+            lblAnnouncementText.setText("[" + timeTag + "] " + message);
+            lblAnnouncementText.setToolTipText(message);
+            announcementBanner.setVisible(true);
+            announcementBanner.revalidate();
+            announcementBanner.repaint();
         });
     }
 
@@ -652,6 +1059,9 @@ public class ClientMainFrame extends JFrame implements ClientUiListener {
         SwingUtilities.invokeLater(() -> {
             styleConnectionChip(connected);
             if (!connected) {
+                judgingWatchdogTimer.stop();
+                activeSubmissionId = null;
+                btnSubmit.setEnabled(true);
                 lblLiveVerdict.setText("× Mất kết nối: " + message);
                 lblLiveVerdict.setForeground(new Color(220, 38, 38));
             }

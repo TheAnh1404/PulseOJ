@@ -4,6 +4,8 @@ import com.vku.pulseoj.backend.master.MasterBackendController;
 import com.vku.pulseoj.common.dto.ProblemDTO;
 import com.vku.pulseoj.common.dto.TestCaseDTO;
 import net.miginfocom.swing.MigLayout;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
@@ -29,6 +31,7 @@ import java.awt.Font;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * [TV1] Problem & Hidden Test Case Management Panel.
@@ -36,7 +39,9 @@ import java.util.concurrent.CompletableFuture;
  */
 public class ProblemManagementPanel extends JPanel {
 
+    private static final Logger logger = LoggerFactory.getLogger(ProblemManagementPanel.class);
     private final MasterBackendController controller;
+    private final AtomicInteger selectionRequestSeq = new AtomicInteger(0);
 
     private final DefaultTableModel problemsModel;
     private final JTable problemsTable;
@@ -219,25 +224,29 @@ public class ProblemManagementPanel extends JPanel {
 
     private void refreshProblemsAsync(Integer selectProblemId) {
         CompletableFuture.runAsync(() -> {
-            List<ProblemDTO> list = controller.getAllProblems();
-            SwingUtilities.invokeLater(() -> {
-                problemsModel.setRowCount(0);
-                int rowToSelect = -1;
-                for (int i = 0; i < list.size(); i++) {
-                    ProblemDTO p = list.get(i);
-                    problemsModel.addRow(new Object[]{
-                            p.getId(), p.getCode(), p.getTitle(), p.getTimeLimitMs(), p.getMemoryLimitMb()
-                    });
-                    if (selectProblemId != null && selectProblemId.equals(p.getId())) {
-                        rowToSelect = i;
+            try {
+                List<ProblemDTO> list = controller.getAllProblems();
+                SwingUtilities.invokeLater(() -> {
+                    problemsModel.setRowCount(0);
+                    int rowToSelect = -1;
+                    for (int i = 0; i < list.size(); i++) {
+                        ProblemDTO p = list.get(i);
+                        problemsModel.addRow(new Object[]{
+                                p.getId(), p.getCode(), p.getTitle(), p.getTimeLimitMs(), p.getMemoryLimitMb()
+                        });
+                        if (selectProblemId != null && selectProblemId.equals(p.getId())) {
+                            rowToSelect = i;
+                        }
                     }
-                }
-                if (rowToSelect >= 0) {
-                    problemsTable.setRowSelectionInterval(rowToSelect, rowToSelect);
-                } else if (selectProblemId == null) {
-                    clearProblemDetails();
-                }
-            });
+                    if (rowToSelect >= 0) {
+                        problemsTable.setRowSelectionInterval(rowToSelect, rowToSelect);
+                    } else {
+                        clearProblemDetails();
+                    }
+                });
+            } catch (Exception ex) {
+                logger.error("Failed to refresh problems list: {}", ex.getMessage(), ex);
+            }
         });
     }
 
@@ -261,39 +270,47 @@ public class ProblemManagementPanel extends JPanel {
         int fallbackTl = ((Number) problemsModel.getValueAt(row, 3)).intValue();
         int fallbackMl = ((Number) problemsModel.getValueAt(row, 4)).intValue();
 
+        int requestId = selectionRequestSeq.incrementAndGet();
         CompletableFuture.runAsync(() -> {
-            ProblemDTO fullProblem = controller.getProblemById(id, true);
-            List<TestCaseDTO> tests = (fullProblem != null && fullProblem.getTestCases() != null)
-                    ? fullProblem.getTestCases()
-                    : controller.getTestCases(id, true);
-            List<TestCaseDTO> safeTests = (tests != null) ? new ArrayList<>(tests) : new ArrayList<>();
+            try {
+                ProblemDTO fullProblem = controller.getProblemById(id, true);
+                List<TestCaseDTO> tests = (fullProblem != null && fullProblem.getTestCases() != null)
+                        ? fullProblem.getTestCases()
+                        : controller.getTestCases(id, true);
+                List<TestCaseDTO> safeTests = (tests != null) ? new ArrayList<>(tests) : new ArrayList<>();
 
-            SwingUtilities.invokeLater(() -> {
-                ProblemDTO selected = (fullProblem != null)
-                        ? fullProblem
-                        : new ProblemDTO(id, fallbackCode, fallbackTitle, "", fallbackTl, fallbackMl);
-                currentSelectedProblem = selected;
-                currentTestCases = safeTests;
-                lblProblemDetails.setText(String.format("[%s] %s | Time: %d ms | Mem: %d MB",
-                        selected.getCode(), selected.getTitle(), selected.getTimeLimitMs(), selected.getMemoryLimitMb()));
+                SwingUtilities.invokeLater(() -> {
+                    if (requestId != selectionRequestSeq.get()) {
+                        return;
+                    }
+                    ProblemDTO selected = (fullProblem != null)
+                            ? fullProblem
+                            : new ProblemDTO(id, fallbackCode, fallbackTitle, "", fallbackTl, fallbackMl);
+                    currentSelectedProblem = selected;
+                    currentTestCases = safeTests;
+                    lblProblemDetails.setText(String.format("[%s] %s | Time: %d ms | Mem: %d MB",
+                            selected.getCode(), selected.getTitle(), selected.getTimeLimitMs(), selected.getMemoryLimitMb()));
 
-                if (selected.getDescription() != null && !selected.getDescription().isEmpty()) {
-                    txtDescription.setText(selected.getDescription());
-                } else {
-                    txtDescription.setText("No description available.");
-                }
-                txtDescription.setCaretPosition(0);
+                    if (selected.getDescription() != null && !selected.getDescription().isEmpty()) {
+                        txtDescription.setText(selected.getDescription());
+                    } else {
+                        txtDescription.setText("No description available.");
+                    }
+                    txtDescription.setCaretPosition(0);
 
-                testCasesModel.setRowCount(0);
-                for (TestCaseDTO tc : currentTestCases) {
-                    testCasesModel.addRow(new Object[]{
-                            tc.getTestOrder(),
-                            tc.isSample() ? "YES" : "NO (Hidden)",
-                            tc.getInputData() != null ? tc.getInputData().replace("\n", " ").trim() : "",
-                            tc.getExpectedOutput() != null ? tc.getExpectedOutput().replace("\n", " ").trim() : ""
-                    });
-                }
-            });
+                    testCasesModel.setRowCount(0);
+                    for (TestCaseDTO tc : currentTestCases) {
+                        testCasesModel.addRow(new Object[]{
+                                tc.getTestOrder(),
+                                tc.isSample() ? "YES" : "NO (Hidden)",
+                                tc.getInputData() != null ? tc.getInputData().replace("\n", " ").trim() : "",
+                                tc.getExpectedOutput() != null ? tc.getExpectedOutput().replace("\n", " ").trim() : ""
+                        });
+                    }
+                });
+            } catch (Exception ex) {
+                logger.error("Failed to load details for problem #{}: {}", id, ex.getMessage(), ex);
+            }
         });
     }
 

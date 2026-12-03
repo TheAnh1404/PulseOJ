@@ -30,8 +30,9 @@ import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Font;
-import java.text.SimpleDateFormat;
-import java.util.Date;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
@@ -43,12 +44,14 @@ public class SubmissionQueuePanel extends JPanel {
     private static final Logger logger = LoggerFactory.getLogger(SubmissionQueuePanel.class);
     private static final int MAX_LOG_LENGTH = 120_000;
 
+    private static final DateTimeFormatter TIME_FMT =
+            DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault());
+
     private final MasterBackendController controller;
     private final DefaultTableModel tableModel;
     private final JTable table;
     private final JLabel lblStats = new JLabel("Submissions in DB: 0 | Queue: 0");
     private final JTextPane txtDispatcherLog = new JTextPane();
-    private final SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss");
 
     public SubmissionQueuePanel(MasterBackendController controller) {
         this.controller = controller;
@@ -176,7 +179,13 @@ public class SubmissionQueuePanel extends JPanel {
 
     private void showSubmissionDetailsDialog(int submissionId) {
         CompletableFuture.runAsync(() -> {
-            SubmissionDTO sub = controller.getSubmissionById(submissionId);
+            SubmissionDTO sub;
+            try {
+                sub = controller.getSubmissionById(submissionId);
+            } catch (Exception ex) {
+                logger.error("Failed to fetch details for submission #{}: {}", submissionId, ex.getMessage(), ex);
+                return;
+            }
             if (sub == null) return;
             SwingUtilities.invokeLater(() -> {
                 JDialog dialog = new JDialog(SwingUtilities.getWindowAncestor(this),
@@ -217,7 +226,7 @@ public class SubmissionQueuePanel extends JPanel {
                 infoPanel.add(new JLabel("Bộ Nhớ:"));
                 infoPanel.add(new JLabel(sub.getMemoryUsedKb() + " KB"));
                 infoPanel.add(new JLabel("Thời Điểm:"));
-                infoPanel.add(new JLabel(sub.getSubmittedAt() > 0 ? timeFmt.format(new Date(sub.getSubmittedAt())) : "N/A"), "wrap");
+                infoPanel.add(new JLabel(sub.getSubmittedAt() > 0 ? formatEpochTime(sub.getSubmittedAt()) : "N/A"), "wrap");
 
                 JTabbedPane tabs = new JTabbedPane();
 
@@ -251,14 +260,18 @@ public class SubmissionQueuePanel extends JPanel {
 
     public void refreshSubmissionsAsync() {
         CompletableFuture.runAsync(() -> {
-            List<SubmissionDTO> list = controller.getAllSubmissions();
-            SwingUtilities.invokeLater(() -> {
-                tableModel.setRowCount(0);
-                for (SubmissionDTO s : list) {
-                    tableModel.addRow(toRowData(s));
-                }
-                updateStatsLabel();
-            });
+            try {
+                List<SubmissionDTO> list = controller.getAllSubmissions();
+                SwingUtilities.invokeLater(() -> {
+                    tableModel.setRowCount(0);
+                    for (SubmissionDTO s : list) {
+                        tableModel.addRow(toRowData(s));
+                    }
+                    updateStatsLabel();
+                });
+            } catch (Exception ex) {
+                logger.error("Failed to refresh submissions queue: {}", ex.getMessage(), ex);
+            }
         });
     }
 
@@ -334,8 +347,12 @@ public class SubmissionQueuePanel extends JPanel {
                 sub.getVerdict() != null ? sub.getVerdict().name() : "PENDING",
                 sub.getExecutionTimeMs(),
                 sub.getWorkerId() != null ? sub.getWorkerId() : "---",
-                sub.getSubmittedAt() > 0 ? timeFmt.format(new Date(sub.getSubmittedAt())) : "N/A"
+                sub.getSubmittedAt() > 0 ? formatEpochTime(sub.getSubmittedAt()) : "N/A"
         };
+    }
+
+    private String formatEpochTime(long epochMillis) {
+        return TIME_FMT.format(Instant.ofEpochMilli(epochMillis));
     }
 
     private int findRowBySubmissionId(int submissionId) {
@@ -388,7 +405,7 @@ public class SubmissionQueuePanel extends JPanel {
                 doc.remove(0, doc.getLength() - (MAX_LOG_LENGTH / 2));
             }
 
-            String timestamp = "[" + timeFmt.format(new Date()) + "] ";
+            String timestamp = "[" + formatEpochTime(System.currentTimeMillis()) + "] ";
             Style tsStyle = doc.addStyle("timestamp", null);
             StyleConstants.setForeground(tsStyle, new Color(100, 116, 139));
             StyleConstants.setBold(tsStyle, false);

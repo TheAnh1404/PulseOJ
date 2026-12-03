@@ -198,6 +198,7 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
                     }
                 });
             } catch (Exception e) {
+                logger.error("Failed to start Master Server: {}", e.getMessage(), e);
                 SwingUtilities.invokeLater(() -> {
                     lblServerStatus.setText("× Server Start Failed: " + e.getMessage());
                     lblServerStatus.setBackground(new Color(254, 242, 242));
@@ -289,6 +290,13 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
             String msg = "Queued sub #" + submission.getId() + " (" + submission.getProblemCode() + ")";
             lblRecentEvent.setText(msg);
             queuePanel.appendDispatcherLog(msg, false);
+            queuePanel.upsertSubmissionRow(submission);
+        });
+    }
+
+    @Override
+    public void onSubmissionRequeued(SubmissionDTO submission, String failedWorkerId, int retryAttempt) {
+        SwingUtilities.invokeLater(() -> {
             queuePanel.upsertSubmissionRow(submission);
         });
     }

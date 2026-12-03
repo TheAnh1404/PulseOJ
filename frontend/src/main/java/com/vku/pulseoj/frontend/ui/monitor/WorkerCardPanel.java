@@ -92,11 +92,11 @@ public class WorkerCardPanel extends JPanel {
             applyCardBorder(new Color(252, 165, 165));
         }
 
-        int cpu = (int) metrics.getCpuLoadPercent();
+        int cpu = Math.max(0, Math.min(100, (int) Math.round(metrics.getCpuLoadPercent())));
         pbCpu.setValue(cpu);
         pbCpu.setString(cpu + "%");
 
-        int ramPercent = (int) metrics.getRamUsagePercent();
+        int ramPercent = Math.max(0, Math.min(100, (int) Math.round(metrics.getRamUsagePercent())));
         pbRam.setValue(ramPercent);
         pbRam.setString(metrics.getUsedRamMb() + " MB / " + metrics.getTotalRamMb() + " MB (" + ramPercent + "%)");
 

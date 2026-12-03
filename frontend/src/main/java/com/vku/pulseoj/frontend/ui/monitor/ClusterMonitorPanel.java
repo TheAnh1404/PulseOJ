@@ -1,13 +1,12 @@
 package com.vku.pulseoj.frontend.ui.monitor;
 
 import com.vku.pulseoj.backend.discovery.ClusterMonitorListener;
+import com.vku.pulseoj.backend.discovery.StressTestGenerator;
+import com.vku.pulseoj.backend.discovery.UdpHeartbeatWatchdog;
 import com.vku.pulseoj.backend.master.MasterBackendController;
-import com.vku.pulseoj.common.dto.ContestantDTO;
 import com.vku.pulseoj.common.dto.NetworkPacketLogDTO;
-import com.vku.pulseoj.common.dto.ProblemDTO;
-import com.vku.pulseoj.common.dto.SubmissionDTO;
 import com.vku.pulseoj.common.dto.WorkerMetricsDTO;
-import com.vku.pulseoj.common.enums.Language;
+import com.vku.pulseoj.common.enums.WorkerStatus;
 import net.miginfocom.swing.MigLayout;
 
 import javax.swing.BorderFactory;
@@ -22,7 +21,6 @@ import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.FlowLayout;
 import java.awt.Font;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -34,6 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class ClusterMonitorPanel extends JPanel implements ClusterMonitorListener {
 
     private final MasterBackendController controller;
+    private final StressTestGenerator stressTestGenerator;
     private final Map<String, WorkerCardPanel> workerCards = new ConcurrentHashMap<>();
     private final JPanel cardsContainer = new JPanel(new FlowLayout(FlowLayout.LEFT, 15, 15));
     private final NetworkInspectorPanel inspectorPanel = new NetworkInspectorPanel();
@@ -43,6 +42,7 @@ public class ClusterMonitorPanel extends JPanel implements ClusterMonitorListene
 
     public ClusterMonitorPanel(MasterBackendController controller) {
         this.controller = controller;
+        this.stressTestGenerator = new StressTestGenerator(controller);
         setLayout(new BorderLayout(10, 10));
         setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
 
@@ -112,11 +112,18 @@ public class ClusterMonitorPanel extends JPanel implements ClusterMonitorListene
         int online = 0;
         int offline = 0;
 
-        for (WorkerMetricsDTO m : controller.getHeartbeatWatchdog().getLatestMetrics().values()) {
-            switch (m.getStatus()) {
-                case IDLE -> online++;
-                case BUSY -> { online++; busy++; }
-                case OFFLINE -> offline++;
+        UdpHeartbeatWatchdog watchdog = controller != null ? controller.getHeartbeatWatchdog() : null;
+        if (watchdog != null) {
+            for (WorkerMetricsDTO m : watchdog.getLatestMetrics().values()) {
+                WorkerStatus st = m.getStatus();
+                if (st == null) {
+                    continue;
+                }
+                switch (st) {
+                    case IDLE -> online++;
+                    case BUSY -> { online++; busy++; }
+                    case OFFLINE -> offline++;
+                }
             }
         }
 
@@ -127,65 +134,41 @@ public class ClusterMonitorPanel extends JPanel implements ClusterMonitorListene
     }
 
     private void runDistributedStressTest() {
-        List<ProblemDTO> problems = controller.getAllProblems();
-        if (problems.isEmpty()) {
-            JOptionPane.showMessageDialog(this,
-                    "Chưa có đề bài nào trong CSDL để chạy thử nghiệm bắn tải.",
-                    "Thông Báo", JOptionPane.WARNING_MESSAGE);
-            return;
-        }
-
-        ProblemDTO targetProblem = problems.get(0);
-        List<ContestantDTO> activeContestants = controller.getAllContestants().stream()
-                .filter(c -> !c.isLocked())
-                .toList();
-        int submissionCount = 20;
-
         btnStressTest.setEnabled(false);
-        CompletableFuture.runAsync(() -> {
-            String sampleJava = """
-                    import java.util.Scanner;
-                    public class Main {
-                        public static void main(String[] args) {
-                            Scanner sc = new Scanner(System.in);
-                            if (sc.hasNextLong()) {
-                                long a = sc.nextLong();
-                                long b = sc.nextLong();
-                                System.out.println(a + b);
-                            }
-                        }
+
+        CompletableFuture
+                .supplyAsync(() -> stressTestGenerator.runStressTest(StressTestGenerator.DEFAULT_SUBMISSION_COUNT))
+                .whenComplete((result, throwable) -> SwingUtilities.invokeLater(() -> {
+                    btnStressTest.setEnabled(true);
+                    if (throwable != null) {
+                        Throwable cause = throwable.getCause() != null ? throwable.getCause() : throwable;
+                        JOptionPane.showMessageDialog(this,
+                                "Lỗi khi chạy thử nghiệm bắn tải: " + cause.getMessage(),
+                                "Lỗi Bắn Tải", JOptionPane.ERROR_MESSAGE);
+                        return;
                     }
-                    """;
-
-            for (int i = 1; i <= submissionCount; i++) {
-                try {
-                    ContestantDTO actor = activeContestants.isEmpty()
-                            ? null
-                            : activeContestants.get((i - 1) % activeContestants.size());
-                    int contestantId = (actor != null) ? actor.getId() : 101;
-                    String username = (actor != null) ? actor.getUsername() : "student01";
-                    SubmissionDTO sub = new SubmissionDTO(
-                            null,
-                            contestantId,
-                            username,
-                            targetProblem.getId(),
-                            targetProblem.getCode(),
-                            Language.JAVA,
-                            sampleJava
-                    );
-                    controller.submitLocalSubmission(sub);
-                    Thread.sleep(80);
-                } catch (Exception ignored) {}
-            }
-
-            SwingUtilities.invokeLater(() -> {
-                btnStressTest.setEnabled(true);
-                JOptionPane.showMessageDialog(this,
-                        "Đã bơm đồng thời 20 bài nộp vào Hàng Đợi Master (Đề: " + targetProblem.getCode() + ")!\n" +
-                        "Hãy quan sát các máy chấm Worker chia tải thực thi và theo dõi tab Hàng Đợi Chấm Bài.",
-                        "Đã Kích Hoạt Bắn Tải Phân Tán", JOptionPane.INFORMATION_MESSAGE);
-            });
-        });
+                    if (result.noProblems()) {
+                        JOptionPane.showMessageDialog(this,
+                                "Chưa có đề bài nào trong CSDL để chạy thử nghiệm bắn tải.",
+                                "Thông Báo", JOptionPane.WARNING_MESSAGE);
+                        return;
+                    }
+                    if (result.submittedCount() == 0 && result.failedCount() > 0) {
+                        JOptionPane.showMessageDialog(this,
+                                "Không thể đẩy bài nộp thử nghiệm: " + result.errorMessage(),
+                                "Lỗi Bắn Tải", JOptionPane.ERROR_MESSAGE);
+                        return;
+                    }
+                    String statusNote = result.failedCount() > 0
+                            ? "\n(Lưu ý: " + result.failedCount() + " bài gặp lỗi khi gửi)"
+                            : "";
+                    JOptionPane.showMessageDialog(this,
+                            "Đã bơm đồng thời " + result.submittedCount() + "/" + result.requestedCount()
+                                    + " bài nộp vào Hàng Đợi Master (Đề: " + result.problemCode()
+                                    + ", Thời gian: " + result.elapsedMs() + " ms)!" + statusNote + "\n"
+                                    + "Hãy quan sát các máy chấm Worker chia tải thực thi và theo dõi tab Hàng Đợi Chấm Bài.",
+                            "Đã Kích Hoạt Bắn Tải Phân Tán", JOptionPane.INFORMATION_MESSAGE);
+                }));
     }
 
     public NetworkInspectorPanel getInspectorPanel() {

@@ -3,6 +3,8 @@ package com.vku.pulseoj.frontend.ui.master;
 import com.vku.pulseoj.backend.master.MasterBackendController;
 import com.vku.pulseoj.common.dto.ContestantDTO;
 import net.miginfocom.swing.MigLayout;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.swing.BorderFactory;
 import javax.swing.ButtonGroup;
@@ -44,6 +46,7 @@ import java.util.concurrent.CompletableFuture;
  */
 public class ContestantManagementPanel extends JPanel {
 
+    private static final Logger logger = LoggerFactory.getLogger(ContestantManagementPanel.class);
     private static final String PASSWORD_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
@@ -90,16 +93,21 @@ public class ContestantManagementPanel extends JPanel {
             @Override
             public Component getTableCellRendererComponent(JTable table, Object value, boolean isSelected, boolean hasFocus, int row, int column) {
                 Component c = super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column);
-                if (value != null && !isSelected) {
-                    String status = value.toString();
-                    if ("ACTIVE".equalsIgnoreCase(status) || "HOẠT ĐỘNG".equalsIgnoreCase(status)) {
-                        c.setForeground(new Color(22, 101, 52)); // Deep green
-                        c.setBackground(new Color(220, 252, 231)); // Soft green
+                if (!isSelected) {
+                    if (value != null) {
+                        String status = value.toString();
+                        if ("ACTIVE".equalsIgnoreCase(status) || "HOẠT ĐỘNG".equalsIgnoreCase(status)) {
+                            c.setForeground(new Color(22, 101, 52)); // Deep green
+                            c.setBackground(new Color(220, 252, 231)); // Soft green
+                        } else {
+                            c.setForeground(new Color(153, 27, 27)); // Deep red
+                            c.setBackground(new Color(254, 226, 226)); // Soft red
+                        }
+                        c.setFont(c.getFont().deriveFont(Font.BOLD, 12f));
                     } else {
-                        c.setForeground(new Color(153, 27, 27)); // Deep red
-                        c.setBackground(new Color(254, 226, 226)); // Soft red
+                        c.setForeground(table.getForeground());
+                        c.setBackground(table.getBackground());
                     }
-                    c.setFont(c.getFont().deriveFont(Font.BOLD, 12f));
                 }
                 return c;
             }
@@ -169,24 +177,28 @@ public class ContestantManagementPanel extends JPanel {
 
     public void refreshTableAsync() {
         CompletableFuture.runAsync(() -> {
-            List<ContestantDTO> contestants = controller.getAllContestants();
-            long activeCount = contestants.stream().filter(c -> !c.isLocked()).count();
-            long lockedCount = contestants.size() - activeCount;
+            try {
+                List<ContestantDTO> contestants = controller.getAllContestants();
+                long activeCount = contestants.stream().filter(c -> !c.isLocked()).count();
+                long lockedCount = contestants.size() - activeCount;
 
-            SwingUtilities.invokeLater(() -> {
-                tableModel.setRowCount(0);
-                for (ContestantDTO c : contestants) {
-                    tableModel.addRow(new Object[]{
-                            c.getId(),
-                            c.getUsername(),
-                            c.getFullName(),
-                            c.isLocked() ? "LOCKED" : "ACTIVE",
-                            c.getCreatedAt() != null ? c.getCreatedAt().toString() : "N/A"
-                    });
-                }
-                lblStats.setText(String.format("Tổng số thí sinh: %d  |  ● Đang hoạt động: %d  |  ● Bị khóa: %d",
-                        contestants.size(), activeCount, lockedCount));
-            });
+                SwingUtilities.invokeLater(() -> {
+                    tableModel.setRowCount(0);
+                    for (ContestantDTO c : contestants) {
+                        tableModel.addRow(new Object[]{
+                                c.getId(),
+                                c.getUsername(),
+                                c.getFullName(),
+                                c.isLocked() ? "LOCKED" : "ACTIVE",
+                                c.getCreatedAt() != null ? c.getCreatedAt().toString() : "N/A"
+                        });
+                    }
+                    lblStats.setText(String.format("Tổng số thí sinh: %d  |  ● Đang hoạt động: %d  |  ● Bị khóa: %d",
+                            contestants.size(), activeCount, lockedCount));
+                });
+            } catch (Exception ex) {
+                logger.error("Failed to refresh contestants list: {}", ex.getMessage(), ex);
+            }
         });
     }
 
@@ -232,9 +244,22 @@ public class ContestantManagementPanel extends JPanel {
         String currentStatus = String.valueOf(tableModel.getValueAt(selectedRow, 3));
         boolean newLocked = !"LOCKED".equalsIgnoreCase(currentStatus);
 
+        btnToggleLock.setEnabled(false);
         CompletableFuture.runAsync(() -> {
-            controller.setContestantLock(id, newLocked);
-            refreshTableAsync();
+            try {
+                controller.setContestantLock(id, newLocked);
+                refreshTableAsync();
+            } catch (Exception ex) {
+                logger.error("Failed to toggle lock status for contestant #{}: {}", id, ex.getMessage(), ex);
+                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(
+                        this,
+                        "Không thể cập nhật trạng thái khóa: " + ex.getMessage(),
+                        "Lỗi Hệ Thống",
+                        JOptionPane.ERROR_MESSAGE
+                ));
+            } finally {
+                SwingUtilities.invokeLater(() -> btnToggleLock.setEnabled(true));
+            }
         });
     }
 

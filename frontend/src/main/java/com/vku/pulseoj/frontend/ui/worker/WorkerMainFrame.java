@@ -1,12 +1,14 @@
 package com.vku.pulseoj.frontend.ui.worker;
 
-import com.vku.pulseoj.backend.discovery.UdpDiscoveryClient;
 import com.vku.pulseoj.backend.worker.WorkerBackendController;
 import com.vku.pulseoj.backend.worker.WorkerUiListener;
 import com.vku.pulseoj.common.dto.JudgeResultDTO;
 import com.vku.pulseoj.common.dto.SubmissionDTO;
+import com.vku.pulseoj.common.enums.Verdict;
 import com.vku.pulseoj.common.enums.WorkerStatus;
 import net.miginfocom.swing.MigLayout;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
@@ -24,16 +26,32 @@ import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.Font;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * [TV2] Judge Worker Application Window.
  * Synchronized with Master modern FlatLightLaf design, Vietnamese labels,
  * Demo Slow Mode (400ms/test) toggle, and Abrupt Crash Simulation.
  */
-public class WorkerMainFrame extends JFrame implements WorkerUiListener {
+public final class WorkerMainFrame extends JFrame implements WorkerUiListener {
 
-    private final WorkerBackendController controller;
+    private static final long serialVersionUID = 1L;
+    private static final Logger logger = LoggerFactory.getLogger(WorkerMainFrame.class);
+    private static final int MAX_CONSOLE_CHARS = 100_000;
+
+    private final transient WorkerBackendController controller;
+    private final transient ExecutorService networkExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "WorkerUI-Network");
+        t.setDaemon(true);
+        return t;
+    });
+    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
 
     private final JTextField txtMasterHost = new JTextField("127.0.0.1", 14);
     private final JTextField txtMasterPort = new JTextField("1099", 6);
@@ -52,12 +70,17 @@ public class WorkerMainFrame extends JFrame implements WorkerUiListener {
         super("PulseOJ - Trạm Chấm Bài Phân Tán [" + controller.getWorkerId() + "]");
         this.controller = controller;
 
-        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                shutdownGracefully();
+            }
+        });
         setSize(980, 700);
         setMinimumSize(new Dimension(860, 540));
         setLocationRelativeTo(null);
 
-        controller.setUiListener(this);
         chkSlowMode.setSelected(controller.isDemoSlowMode());
 
         setLayout(new BorderLayout(0, 0));
@@ -175,6 +198,9 @@ public class WorkerMainFrame extends JFrame implements WorkerUiListener {
         bodyPanel.add(centerPanel, BorderLayout.CENTER);
         add(bodyPanel, BorderLayout.CENTER);
 
+        // Register listener after all UI components are initialized
+        controller.setUiListener(this);
+
         // Event Listeners
         btnDiscover.addActionListener(e -> autoDiscoverMaster());
         btnConnect.addActionListener(e -> toggleConnection());
@@ -214,60 +240,92 @@ public class WorkerMainFrame extends JFrame implements WorkerUiListener {
 
     private void autoDiscoverMaster() {
         btnDiscover.setEnabled(false);
-        txtConsole.append(">>> Đang phát sóng UDP Broadcast tìm Master trên cổng 8888 (timeout 2000 ms)...\n");
+        appendConsoleLine(">>> Đang phát sóng UDP Broadcast tìm Master trên cổng 8888 (timeout 2000 ms)...");
 
-        CompletableFuture.runAsync(() -> {
-            UdpDiscoveryClient.DiscoveryResult result = controller.autoDiscoverMaster(2000);
-            SwingUtilities.invokeLater(() -> {
-                btnDiscover.setEnabled(true);
-                if (result.found()) {
-                    txtMasterHost.setText(result.masterHost());
-                    txtMasterPort.setText(String.valueOf(result.masterRmiPort()));
-                    txtConsole.append(">>> Đã tìm thấy Master Server tại: " + result.masterHost() + ":" + result.masterRmiPort() + "\n");
-                } else {
-                    txtConsole.append(">>> Không tìm thấy Master: " + result.message() + "\n");
-                    JOptionPane.showMessageDialog(this, result.message(), "Tự Động Tìm Kiếm LAN", JOptionPane.INFORMATION_MESSAGE);
-                }
-            });
-        });
+        CompletableFuture.supplyAsync(() -> controller.discoverMaster(2000), networkExecutor)
+                .whenComplete((result, ex) -> SwingUtilities.invokeLater(() -> {
+                    if (shuttingDown.get()) {
+                        return;
+                    }
+                    btnDiscover.setEnabled(!controller.isConnected() && btnConnect.isEnabled());
+                    if (ex != null) {
+                        String err = ex.getCause() != null ? ex.getCause().getMessage() : ex.getMessage();
+                        appendConsoleLine(">>> Lỗi tìm kiếm Master: " + err);
+                        JOptionPane.showMessageDialog(this, "Lỗi tìm kiếm Master: " + err,
+                                "Tự Động Tìm Kiếm LAN", JOptionPane.ERROR_MESSAGE);
+                        return;
+                    }
+                    if (result.found()) {
+                        txtMasterHost.setText(result.masterHost());
+                        txtMasterPort.setText(String.valueOf(result.masterRmiPort()));
+                        appendConsoleLine(">>> Đã tìm thấy Master Server tại: " + result.masterHost() + ":" + result.masterRmiPort());
+                    } else {
+                        appendConsoleLine(">>> Không tìm thấy Master: " + result.message());
+                        JOptionPane.showMessageDialog(this, result.message(), "Tự Động Tìm Kiếm LAN", JOptionPane.INFORMATION_MESSAGE);
+                    }
+                }));
     }
 
     private void toggleConnection() {
         if (!controller.isConnected()) {
             String host = txtMasterHost.getText().trim();
-            int port = Integer.parseInt(txtMasterPort.getText().trim());
+            if (host.isEmpty()) {
+                JOptionPane.showMessageDialog(this,
+                        "Vui lòng nhập địa chỉ IP hoặc hostname của Master Server.",
+                        "Thông Tin Không Hợp Lệ", JOptionPane.WARNING_MESSAGE);
+                txtMasterHost.requestFocusInWindow();
+                return;
+            }
+
+            int port;
+            try {
+                port = Integer.parseInt(txtMasterPort.getText().trim());
+                if (port < 1 || port > 65535) {
+                    throw new NumberFormatException("Port out of range");
+                }
+            } catch (NumberFormatException nfe) {
+                JOptionPane.showMessageDialog(this,
+                        "Cổng RMI phải là số nguyên hợp lệ từ 1 đến 65535.",
+                        "Cổng RMI Không Hợp Lệ", JOptionPane.WARNING_MESSAGE);
+                txtMasterPort.requestFocusInWindow();
+                return;
+            }
 
             btnConnect.setEnabled(false);
-            txtConsole.append(">>> Đang đăng ký Worker với Master tại " + host + ":" + port + "...\n");
+            btnDiscover.setEnabled(false);
+            txtMasterHost.setEnabled(false);
+            txtMasterPort.setEnabled(false);
+            appendConsoleLine(">>> Đang đăng ký Worker với Master tại " + host + ":" + port + "...");
 
-            CompletableFuture.runAsync(() -> {
-                boolean ok = controller.connectToMaster(host, port);
-                SwingUtilities.invokeLater(() -> {
-                    btnConnect.setEnabled(true);
-                    if (ok) {
-                        btnConnect.setText("× Ngắt Kết Nối");
-                        btnConnect.setBackground(new Color(100, 116, 139));
-                        btnCrash.setEnabled(true);
-                        txtMasterHost.setEnabled(false);
-                        txtMasterPort.setEnabled(false);
-                        btnDiscover.setEnabled(false);
-                    } else {
-                        JOptionPane.showMessageDialog(this,
-                                "Không thể kết nối tới Master RMI Server tại " + host + ":" + port,
-                                "Lỗi Kết Nối", JOptionPane.ERROR_MESSAGE);
-                    }
-                });
-            });
+            CompletableFuture.supplyAsync(() -> controller.connectToMaster(host, port), networkExecutor)
+                    .whenComplete((ok, ex) -> SwingUtilities.invokeLater(() -> {
+                        btnConnect.setEnabled(true);
+                        if (ex == null && Boolean.TRUE.equals(ok)) {
+                            btnConnect.setText("× Ngắt Kết Nối");
+                            btnConnect.setBackground(new Color(100, 116, 139));
+                            btnCrash.setEnabled(true);
+                        } else {
+                            txtMasterHost.setEnabled(true);
+                            txtMasterPort.setEnabled(true);
+                            btnDiscover.setEnabled(true);
+                            String msg = (ex != null && ex.getCause() != null)
+                                    ? ex.getCause().getMessage()
+                                    : "Không thể kết nối tới Master RMI Server tại " + host + ":" + port;
+                            JOptionPane.showMessageDialog(this, msg, "Lỗi Kết Nối", JOptionPane.ERROR_MESSAGE);
+                        }
+                    }));
         } else {
-            controller.disconnect();
-            btnConnect.setText("► Kết Nối Cụm Master");
-            btnConnect.setBackground(new Color(37, 99, 235));
+            btnConnect.setEnabled(false);
             btnCrash.setEnabled(false);
-            txtMasterHost.setEnabled(true);
-            txtMasterPort.setEnabled(true);
-            btnDiscover.setEnabled(true);
-            styleStatusChip(WorkerStatus.OFFLINE);
-            lblCurrentTask.setText("Đã ngắt kết nối khỏi cụm Master.");
+            appendConsoleLine(">>> Đang ngắt kết nối khỏi cụm Master...");
+
+            CompletableFuture.runAsync(controller::disconnect, networkExecutor)
+                    .whenComplete((v, ex) -> SwingUtilities.invokeLater(() -> {
+                        if (ex != null) {
+                            logger.warn("Error while disconnecting worker: {}", ex.getMessage());
+                        }
+                        resetDisconnectedUi("Đã ngắt kết nối khỏi cụm Master.");
+                    }));
         }
     }
 
@@ -280,15 +338,61 @@ public class WorkerMainFrame extends JFrame implements WorkerUiListener {
                 "Xác Nhận Giả Lập Sập Máy Chấm", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
 
         if (confirm == JOptionPane.YES_OPTION) {
-            controller.simulateCrash();
-            btnConnect.setText("► Kết Nối Cụm Master");
-            btnConnect.setBackground(new Color(37, 99, 235));
+            btnConnect.setEnabled(false);
             btnCrash.setEnabled(false);
-            txtMasterHost.setEnabled(true);
-            txtMasterPort.setEnabled(true);
-            btnDiscover.setEnabled(true);
-            styleStatusChip(WorkerStatus.OFFLINE);
+            CompletableFuture.runAsync(controller::simulateCrash, networkExecutor)
+                    .whenComplete((v, ex) -> SwingUtilities.invokeLater(() -> {
+                        if (ex != null) {
+                            logger.warn("Error during crash simulation: {}", ex.getMessage());
+                        }
+                        resetDisconnectedUi("Đã giả lập sập máy chấm (Offline).");
+                    }));
         }
+    }
+
+    private void resetDisconnectedUi(String taskMessage) {
+        btnConnect.setText("► Kết Nối Cụm Master");
+        btnConnect.setBackground(new Color(37, 99, 235));
+        btnConnect.setEnabled(true);
+        btnCrash.setEnabled(false);
+        txtMasterHost.setEnabled(true);
+        txtMasterPort.setEnabled(true);
+        btnDiscover.setEnabled(true);
+        styleStatusChip(WorkerStatus.OFFLINE);
+        pbTestProgress.setValue(0);
+        pbTestProgress.setString("Ngoại tuyến (Offline)");
+        lblCurrentTask.setText(taskMessage);
+    }
+
+    private void shutdownGracefully() {
+        if (!shuttingDown.compareAndSet(false, true)) {
+            return;
+        }
+        btnConnect.setEnabled(false);
+        btnDiscover.setEnabled(false);
+        btnCrash.setEnabled(false);
+        appendConsoleLine(">>> Đang đóng trạm chấm và ngắt kết nối khỏi Master...");
+
+        CompletableFuture.runAsync(controller::disconnect, networkExecutor)
+                .orTimeout(2, TimeUnit.SECONDS)
+                .whenComplete((v, ex) -> SwingUtilities.invokeLater(() -> {
+                    networkExecutor.shutdownNow();
+                    dispose();
+                    System.exit(0);
+                }));
+    }
+
+    private void appendConsoleLine(String line) {
+        txtConsole.append(line + "\n");
+        int len = txtConsole.getDocument().getLength();
+        if (len > MAX_CONSOLE_CHARS) {
+            try {
+                txtConsole.getDocument().remove(0, len - MAX_CONSOLE_CHARS);
+            } catch (Exception e) {
+                logger.trace("Console trim skipped: {}", e.getMessage());
+            }
+        }
+        txtConsole.setCaretPosition(txtConsole.getDocument().getLength());
     }
 
     // =========================================================================
@@ -320,8 +424,8 @@ public class WorkerMainFrame extends JFrame implements WorkerUiListener {
     @Override
     public void onTestExecuting(int currentTest, int totalTests) {
         SwingUtilities.invokeLater(() -> {
-            int percent = (int) (((double) currentTest / totalTests) * 100);
-            pbTestProgress.setValue(percent);
+            int percent = totalTests > 0 ? (int) (((double) currentTest / totalTests) * 100) : 0;
+            pbTestProgress.setValue(Math.min(100, Math.max(0, percent)));
             pbTestProgress.setString(String.format("Đang chạy Test %d / %d (%d%%)", currentTest, totalTests, percent));
         });
     }
@@ -329,28 +433,32 @@ public class WorkerMainFrame extends JFrame implements WorkerUiListener {
     @Override
     public void onTestFinished(JudgeResultDTO result) {
         SwingUtilities.invokeLater(() -> {
-            int percent = (int) (((double) result.getCurrentTestIndex() / result.getTotalTests()) * 100);
-            pbTestProgress.setValue(percent);
+            if (result.getVerdict() == Verdict.CE || result.getCurrentTestIndex() <= 0) {
+                pbTestProgress.setValue(0);
+                pbTestProgress.setString("Lỗi biên dịch (CE)");
+                return;
+            }
+            int total = result.getTotalTests();
+            int percent = total > 0 ? (int) (((double) result.getCurrentTestIndex() / total) * 100) : 0;
+            pbTestProgress.setValue(Math.min(100, Math.max(0, percent)));
             pbTestProgress.setString(String.format("Test %d/%d -> %s (%d ms)",
-                    result.getCurrentTestIndex(), result.getTotalTests(), result.getVerdict(), result.getExecutionTimeMs()));
+                    result.getCurrentTestIndex(), total, result.getVerdict(), result.getExecutionTimeMs()));
         });
     }
 
     @Override
     public void onJobFinished(SubmissionDTO submission) {
         SwingUtilities.invokeLater(() -> {
+            String verdictName = submission.getVerdict() != null ? submission.getVerdict().name() : "UNKNOWN";
             lblCurrentTask.setText(String.format("[OK] Hoàn tất Bài nộp #%d → Kết quả: %s (Thời gian max: %d ms)",
-                    submission.getId(), submission.getVerdict(), submission.getExecutionTimeMs()));
+                    submission.getId(), verdictName, submission.getExecutionTimeMs()));
             pbTestProgress.setValue(100);
-            pbTestProgress.setString("Hoàn tất: " + submission.getVerdict().name());
+            pbTestProgress.setString("Hoàn tất: " + verdictName);
         });
     }
 
     @Override
     public void onSandboxConsoleOutput(String line) {
-        SwingUtilities.invokeLater(() -> {
-            txtConsole.append(line + "\n");
-            txtConsole.setCaretPosition(txtConsole.getDocument().getLength());
-        });
+        SwingUtilities.invokeLater(() -> appendConsoleLine(line));
     }
 }

@@ -39,9 +39,10 @@ public class NetworkInspectorPanel extends JPanel {
     });
     private final JCheckBox chkAutoScroll = new JCheckBox("Tự cuộn dòng mới", true);
     private final JCheckBox chkPause = new JCheckBox("Tạm dừng bắt gói", false);
-    private final JLabel lblPacketCount = new JLabel("Gói tin hiển thị: 0");
+    private final JLabel lblPacketCount = new JLabel("Gói tin hiển thị: 0 / 0");
 
     private final LinkedList<NetworkPacketLogDTO> packetBuffer = new LinkedList<>();
+    private volatile boolean capturePaused = false;
 
     public NetworkInspectorPanel() {
         setLayout(new BorderLayout(5, 5));
@@ -81,6 +82,8 @@ public class NetworkInspectorPanel extends JPanel {
                         c.setForeground(new Color(30, 66, 159));
                     }
                     c.setFont(c.getFont().deriveFont(Font.BOLD, 11f));
+                } else {
+                    c.setFont(table.getFont());
                 }
                 return c;
             }
@@ -112,6 +115,7 @@ public class NetworkInspectorPanel extends JPanel {
         toolbar.add(cbProtocolFilter);
 
         toolbar.add(chkAutoScroll);
+        chkPause.addItemListener(e -> capturePaused = chkPause.isSelected());
         toolbar.add(chkPause);
 
         JButton btnClear = new JButton("× Xóa Nhật Ký");
@@ -120,7 +124,7 @@ public class NetworkInspectorPanel extends JPanel {
         btnClear.addActionListener(e -> {
             tableModel.setRowCount(0);
             packetBuffer.clear();
-            lblPacketCount.setText("Gói tin hiển thị: 0");
+            lblPacketCount.setText("Gói tin hiển thị: 0 / 0");
         });
         toolbar.add(btnClear, "skip 1, align right");
         add(toolbar, BorderLayout.NORTH);
@@ -211,9 +215,14 @@ public class NetworkInspectorPanel extends JPanel {
     }
 
     public void logPacket(NetworkPacketLogDTO pkt) {
-        if (chkPause.isSelected()) return;
+        if (pkt == null || capturePaused) {
+            return;
+        }
 
         SwingUtilities.invokeLater(() -> {
+            if (capturePaused) {
+                return;
+            }
             if (packetBuffer.size() >= MAX_PACKET_HISTORY) {
                 packetBuffer.removeFirst();
             }
