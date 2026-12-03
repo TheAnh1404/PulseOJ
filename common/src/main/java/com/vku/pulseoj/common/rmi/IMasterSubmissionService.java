@@ -24,6 +24,18 @@ public interface IMasterSubmissionService extends Remote {
     LoginResponseDTO login(LoginRequestDTO request) throws RemoteException;
 
     /**
+     * Registers or updates a contestant's reverse RMI callback stub upon login/connect
+     * so system announcements and scoreboard broadcasts are received before submitting.
+     */
+    void registerCallback(int contestantId, IClientCallbackService callback) throws RemoteException;
+
+    /**
+     * Unregisters a contestant's reverse RMI callback stub upon graceful disconnect/logout
+     * only if the currently registered stub matches the provided callback instance.
+     */
+    void unregisterCallback(int contestantId, IClientCallbackService callback) throws RemoteException;
+
+    /**
      * Retrieves the list of all active contest problems.
      */
     List<ProblemDTO> getAllProblems() throws RemoteException;
