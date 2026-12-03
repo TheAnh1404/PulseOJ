@@ -60,13 +60,14 @@ public class ContestantAccountDAO {
      * Returns ContestantDTO if valid and not locked; returns null if invalid.
      */
     public ContestantDTO authenticate(String username, String rawPassword) {
-        if (username == null || rawPassword == null) {
+        if (username == null || username.isBlank() || rawPassword == null) {
             return null;
         }
+        String normalizedUsername = username.trim();
 
         if (NeonDataSourceConfig.isMockMode()) {
-            MockContestant mock = MOCK_STORE_BY_USERNAME.get(username);
-            if (mock != null && !mock.isLocked && BCrypt.checkpw(rawPassword, mock.passwordHash)) {
+            MockContestant mock = MOCK_STORE_BY_USERNAME.get(normalizedUsername);
+            if (mock != null && !mock.isLocked && safeCheckPassword(rawPassword, mock.passwordHash, normalizedUsername)) {
                 return new ContestantDTO(mock.id, mock.username, mock.fullName, mock.isLocked, mock.createdAt);
             }
             return null;
@@ -76,17 +77,17 @@ public class ContestantAccountDAO {
                      "FROM contestants WHERE username = ?";
         try (Connection conn = NeonDataSourceConfig.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, username);
+            ps.setString(1, normalizedUsername);
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
                     boolean locked = rs.getBoolean("is_locked");
                     if (locked) {
-                        logger.warn("Contestant [{}] attempted login but account is locked.", username);
+                        logger.warn("Contestant [{}] attempted login but account is locked.", normalizedUsername);
                         return null;
                     }
 
                     String storedHash = rs.getString("password_hash");
-                    if (BCrypt.checkpw(rawPassword, storedHash)) {
+                    if (safeCheckPassword(rawPassword, storedHash, normalizedUsername)) {
                         Timestamp ts = rs.getTimestamp("created_at");
                         Instant created = (ts != null) ? ts.toInstant() : Instant.now();
                         return new ContestantDTO(
@@ -100,9 +101,21 @@ public class ContestantAccountDAO {
                 }
             }
         } catch (SQLException e) {
-            logger.error("Error during authentication for username [{}]: {}", username, e.getMessage());
+            logger.error("Error during authentication for username [{}]: {}", normalizedUsername, e.getMessage());
         }
         return null;
+    }
+
+    private boolean safeCheckPassword(String rawPassword, String storedHash, String username) {
+        if (storedHash == null || storedHash.isBlank()) {
+            return false;
+        }
+        try {
+            return BCrypt.checkpw(rawPassword, storedHash);
+        } catch (IllegalArgumentException e) {
+            logger.warn("Invalid BCrypt hash stored for contestant [{}]: {}", username, e.getMessage());
+            return false;
+        }
     }
 
     /**
@@ -146,6 +159,11 @@ public class ContestantAccountDAO {
                     return new ContestantDTO(id, trimmedUsername, trimmedFullName, false, created);
                 }
             }
+        } catch (SQLException e) {
+            if ("23505".equals(e.getSQLState())) {
+                throw new IllegalStateException("Contestant username already exists: " + trimmedUsername, e);
+            }
+            throw e;
         }
         throw new SQLException("Failed to retrieve generated key for created contestant");
     }
@@ -264,6 +282,16 @@ public class ContestantAccountDAO {
                 }
                 conn.commit();
                 return created;
+            } catch (SQLException ex) {
+                try {
+                    conn.rollback();
+                } catch (SQLException rollbackEx) {
+                    logger.error("Failed to rollback batch contestant creation: {}", rollbackEx.getMessage());
+                }
+                if ("23505".equals(ex.getSQLState())) {
+                    throw new IllegalStateException("Duplicate contestant username in batch creation", ex);
+                }
+                throw ex;
             } catch (Exception ex) {
                 try {
                     conn.rollback();
@@ -329,6 +357,9 @@ public class ContestantAccountDAO {
      * Locks or unlocks a contestant account.
      */
     public boolean setLockStatus(int contestantId, boolean locked) {
+        if (contestantId <= 0) {
+            return false;
+        }
         if (NeonDataSourceConfig.isMockMode()) {
             MockContestant mock = MOCK_STORE_BY_ID.get(contestantId);
             if (mock != null) {
@@ -351,6 +382,9 @@ public class ContestantAccountDAO {
     }
 
     public ContestantDTO getById(int contestantId) {
+        if (contestantId <= 0) {
+            return null;
+        }
         if (NeonDataSourceConfig.isMockMode()) {
             MockContestant mock = MOCK_STORE_BY_ID.get(contestantId);
             if (mock != null) {

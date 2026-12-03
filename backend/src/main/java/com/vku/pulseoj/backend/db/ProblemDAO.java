@@ -87,25 +87,51 @@ public class ProblemDAO {
 
         List<ProblemDTO> list = new ArrayList<>();
         String sql = "SELECT id, code, title, description, time_limit_ms, memory_limit_mb FROM problems ORDER BY id ASC";
-        try (Connection conn = NeonDataSourceConfig.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql);
-             ResultSet rs = ps.executeQuery()) {
-            while (rs.next()) {
-                ProblemDTO p = new ProblemDTO(
-                        rs.getInt("id"),
-                        rs.getString("code"),
-                        rs.getString("title"),
-                        rs.getString("description"),
-                        rs.getInt("time_limit_ms"),
-                        rs.getInt("memory_limit_mb")
-                );
-                p.setTestCases(getTestCasesForProblem(conn, p.getId(), false));
-                list.add(p);
+        try (Connection conn = NeonDataSourceConfig.getConnection()) {
+            Map<Integer, List<TestCaseDTO>> sampleTestsByProblem = getAllSampleTestCasesGrouped(conn);
+            try (PreparedStatement ps = conn.prepareStatement(sql);
+                 ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    int problemId = rs.getInt("id");
+                    ProblemDTO p = new ProblemDTO(
+                            problemId,
+                            rs.getString("code"),
+                            rs.getString("title"),
+                            rs.getString("description"),
+                            rs.getInt("time_limit_ms"),
+                            rs.getInt("memory_limit_mb")
+                    );
+                    p.setTestCases(sampleTestsByProblem.getOrDefault(problemId, List.of()));
+                    list.add(p);
+                }
             }
         } catch (SQLException e) {
             logger.error("Error retrieving problems from DB: {}", e.getMessage());
         }
         return list;
+    }
+
+    private Map<Integer, List<TestCaseDTO>> getAllSampleTestCasesGrouped(Connection conn) {
+        Map<Integer, List<TestCaseDTO>> grouped = new java.util.HashMap<>();
+        String sql = "SELECT id, problem_id, test_order, input_data, expected_output, is_sample " +
+                     "FROM test_cases WHERE is_sample = TRUE ORDER BY problem_id ASC, test_order ASC";
+        try (PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                int problemId = rs.getInt("problem_id");
+                grouped.computeIfAbsent(problemId, k -> new ArrayList<>()).add(new TestCaseDTO(
+                        rs.getInt("id"),
+                        problemId,
+                        rs.getInt("test_order"),
+                        rs.getString("input_data"),
+                        rs.getString("expected_output"),
+                        rs.getBoolean("is_sample")
+                ));
+            }
+        } catch (SQLException e) {
+            logger.error("Error batch-fetching sample test cases: {}", e.getMessage());
+        }
+        return grouped;
     }
 
     /**
@@ -154,7 +180,7 @@ public class ProblemDAO {
                 if (all != null) {
                     for (TestCaseDTO tc : all) {
                         if (includeHidden || tc.isSample()) {
-                            result.add(tc);
+                            result.add(shallowCopyTestCase(tc));
                         }
                     }
                 }
@@ -202,9 +228,13 @@ public class ProblemDAO {
                 || problem.getTitle() == null || problem.getTitle().isBlank()) {
             throw new IllegalArgumentException("Problem code and title must not be empty");
         }
+        if (problem.getTimeLimitMs() <= 0 || problem.getMemoryLimitMb() <= 0) {
+            throw new IllegalArgumentException("Problem timeLimitMs and memoryLimitMb must be positive");
+        }
 
         String normalizedCode = problem.getCode().trim().toUpperCase();
         String normalizedTitle = problem.getTitle().trim();
+        String safeDescription = problem.getDescription() != null ? problem.getDescription() : "";
 
         if (NeonDataSourceConfig.isMockMode()) {
             synchronized (MOCK_LOCK) {
@@ -215,8 +245,9 @@ public class ProblemDAO {
                 problem.setId(id);
                 problem.setCode(normalizedCode);
                 problem.setTitle(normalizedTitle);
-                MOCK_PROBLEMS.put(id, problem);
-                MOCK_PROBLEMS_BY_CODE.put(normalizedCode, problem);
+                problem.setDescription(safeDescription);
+                MOCK_PROBLEMS.put(id, shallowCopy(problem));
+                MOCK_PROBLEMS_BY_CODE.put(normalizedCode, MOCK_PROBLEMS.get(id));
                 return problem;
             }
         }
@@ -227,7 +258,7 @@ public class ProblemDAO {
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, normalizedCode);
             ps.setString(2, normalizedTitle);
-            ps.setString(3, problem.getDescription());
+            ps.setString(3, safeDescription);
             ps.setInt(4, problem.getTimeLimitMs());
             ps.setInt(5, problem.getMemoryLimitMb());
 
@@ -236,9 +267,15 @@ public class ProblemDAO {
                     problem.setId(rs.getInt("id"));
                     problem.setCode(normalizedCode);
                     problem.setTitle(normalizedTitle);
+                    problem.setDescription(safeDescription);
                     return problem;
                 }
             }
+        } catch (SQLException e) {
+            if ("23505".equals(e.getSQLState())) {
+                throw new IllegalStateException("Problem code already exists: " + normalizedCode, e);
+            }
+            throw e;
         }
         throw new SQLException("Failed to insert problem");
     }
@@ -254,9 +291,13 @@ public class ProblemDAO {
                 || problem.getTitle() == null || problem.getTitle().isBlank()) {
             throw new IllegalArgumentException("Problem code and title must not be empty");
         }
+        if (problem.getTimeLimitMs() <= 0 || problem.getMemoryLimitMb() <= 0) {
+            throw new IllegalArgumentException("Problem timeLimitMs and memoryLimitMb must be positive");
+        }
 
         String normalizedCode = problem.getCode().trim().toUpperCase();
         String normalizedTitle = problem.getTitle().trim();
+        String safeDescription = problem.getDescription() != null ? problem.getDescription() : "";
 
         if (NeonDataSourceConfig.isMockMode()) {
             synchronized (MOCK_LOCK) {
@@ -274,7 +315,7 @@ public class ProblemDAO {
                 }
                 existing.setCode(normalizedCode);
                 existing.setTitle(normalizedTitle);
-                existing.setDescription(problem.getDescription());
+                existing.setDescription(safeDescription);
                 existing.setTimeLimitMs(problem.getTimeLimitMs());
                 existing.setMemoryLimitMb(problem.getMemoryLimitMb());
 
@@ -283,6 +324,7 @@ public class ProblemDAO {
 
                 problem.setCode(normalizedCode);
                 problem.setTitle(normalizedTitle);
+                problem.setDescription(safeDescription);
                 return problem;
             }
         }
@@ -293,7 +335,7 @@ public class ProblemDAO {
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, normalizedCode);
             ps.setString(2, normalizedTitle);
-            ps.setString(3, problem.getDescription());
+            ps.setString(3, safeDescription);
             ps.setInt(4, problem.getTimeLimitMs());
             ps.setInt(5, problem.getMemoryLimitMb());
             ps.setInt(6, problem.getId());
@@ -303,7 +345,13 @@ public class ProblemDAO {
             }
             problem.setCode(normalizedCode);
             problem.setTitle(normalizedTitle);
+            problem.setDescription(safeDescription);
             return problem;
+        } catch (SQLException e) {
+            if ("23505".equals(e.getSQLState())) {
+                throw new IllegalStateException("Problem code already exists: " + normalizedCode, e);
+            }
+            throw e;
         }
     }
 
@@ -383,12 +431,21 @@ public class ProblemDAO {
             throw new IllegalArgumentException("TestCase and problemId must be valid");
         }
 
+        String safeInput = testCase.getInputData() != null ? testCase.getInputData() : "";
+        String safeOutput = testCase.getExpectedOutput() != null ? testCase.getExpectedOutput() : "";
+
         if (NeonDataSourceConfig.isMockMode()) {
             synchronized (MOCK_LOCK) {
+                if (!MOCK_PROBLEMS.containsKey(testCase.getProblemId())) {
+                    throw new IllegalStateException("Problem not found with id: " + testCase.getProblemId());
+                }
                 ensureUniqueMockTestOrder(testCase.getProblemId(), testCase.getTestOrder(), null);
                 int id = TEST_CASE_ID_GEN.incrementAndGet();
                 testCase.setId(id);
-                MOCK_TEST_CASES.computeIfAbsent(testCase.getProblemId(), k -> new ArrayList<>()).add(testCase);
+                testCase.setInputData(safeInput);
+                testCase.setExpectedOutput(safeOutput);
+                MOCK_TEST_CASES.computeIfAbsent(testCase.getProblemId(), k -> new ArrayList<>())
+                        .add(shallowCopyTestCase(testCase));
                 return testCase;
             }
         }
@@ -399,16 +456,27 @@ public class ProblemDAO {
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setInt(1, testCase.getProblemId());
             ps.setInt(2, testCase.getTestOrder());
-            ps.setString(3, testCase.getInputData());
-            ps.setString(4, testCase.getExpectedOutput());
+            ps.setString(3, safeInput);
+            ps.setString(4, safeOutput);
             ps.setBoolean(5, testCase.isSample());
 
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
                     testCase.setId(rs.getInt("id"));
+                    testCase.setInputData(safeInput);
+                    testCase.setExpectedOutput(safeOutput);
                     return testCase;
                 }
             }
+        } catch (SQLException e) {
+            if ("23505".equals(e.getSQLState())) {
+                throw new IllegalStateException(
+                        "Test order already exists for problem " + testCase.getProblemId() + ": " + testCase.getTestOrder(), e);
+            }
+            if ("23503".equals(e.getSQLState())) {
+                throw new IllegalStateException("Problem not found with id: " + testCase.getProblemId(), e);
+            }
+            throw e;
         }
         throw new SQLException("Failed to insert test case");
     }
@@ -421,6 +489,9 @@ public class ProblemDAO {
             throw new IllegalArgumentException("TestCase id must be valid");
         }
 
+        String safeInput = testCase.getInputData() != null ? testCase.getInputData() : "";
+        String safeOutput = testCase.getExpectedOutput() != null ? testCase.getExpectedOutput() : "";
+
         if (NeonDataSourceConfig.isMockMode()) {
             synchronized (MOCK_LOCK) {
                 TestCaseDTO existing = findMockTestCaseById(testCase.getId());
@@ -429,10 +500,12 @@ public class ProblemDAO {
                 }
                 ensureUniqueMockTestOrder(existing.getProblemId(), testCase.getTestOrder(), existing.getId());
                 existing.setTestOrder(testCase.getTestOrder());
-                existing.setInputData(testCase.getInputData());
-                existing.setExpectedOutput(testCase.getExpectedOutput());
+                existing.setInputData(safeInput);
+                existing.setExpectedOutput(safeOutput);
                 existing.setSample(testCase.isSample());
                 testCase.setProblemId(existing.getProblemId());
+                testCase.setInputData(safeInput);
+                testCase.setExpectedOutput(safeOutput);
                 return testCase;
             }
         }
@@ -442,17 +515,25 @@ public class ProblemDAO {
         try (Connection conn = NeonDataSourceConfig.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setInt(1, testCase.getTestOrder());
-            ps.setString(2, testCase.getInputData());
-            ps.setString(3, testCase.getExpectedOutput());
+            ps.setString(2, safeInput);
+            ps.setString(3, safeOutput);
             ps.setBoolean(4, testCase.isSample());
             ps.setInt(5, testCase.getId());
 
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
                     testCase.setProblemId(rs.getInt("problem_id"));
+                    testCase.setInputData(safeInput);
+                    testCase.setExpectedOutput(safeOutput);
                     return testCase;
                 }
             }
+        } catch (SQLException e) {
+            if ("23505".equals(e.getSQLState())) {
+                throw new IllegalStateException(
+                        "Test order already exists for problem " + testCase.getProblemId() + ": " + testCase.getTestOrder(), e);
+            }
+            throw e;
         }
         throw new SQLException("TestCase not found with id: " + testCase.getId());
     }
@@ -512,5 +593,10 @@ public class ProblemDAO {
     private ProblemDTO shallowCopy(ProblemDTO orig) {
         return new ProblemDTO(orig.getId(), orig.getCode(), orig.getTitle(), orig.getDescription(),
                 orig.getTimeLimitMs(), orig.getMemoryLimitMb());
+    }
+
+    private TestCaseDTO shallowCopyTestCase(TestCaseDTO orig) {
+        return new TestCaseDTO(orig.getId(), orig.getProblemId(), orig.getTestOrder(),
+                orig.getInputData(), orig.getExpectedOutput(), orig.isSample());
     }
 }

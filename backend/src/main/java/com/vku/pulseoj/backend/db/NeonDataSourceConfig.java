@@ -26,9 +26,9 @@ public class NeonDataSourceConfig {
 
     private static final Logger logger = LoggerFactory.getLogger(NeonDataSourceConfig.class);
 
-    private static HikariDataSource dataSource;
-    private static boolean isInitialized = false;
-    private static boolean isMockMode = false;
+    private static volatile HikariDataSource dataSource;
+    private static volatile boolean isInitialized = false;
+    private static volatile boolean isMockMode = false;
 
     private NeonDataSourceConfig() {}
 
@@ -105,6 +105,9 @@ public class NeonDataSourceConfig {
                     }
                     if (cleanQuery.length() > 0) {
                         normalized.append("?").append(cleanQuery);
+                        if (!cleanQuery.toString().contains("sslmode=")) {
+                            normalized.append("&sslmode=require");
+                        }
                     } else {
                         normalized.append("?sslmode=require");
                     }
@@ -112,7 +115,7 @@ public class NeonDataSourceConfig {
                     normalized.append("?sslmode=require");
                 }
                 dbUrl = normalized.toString();
-                logger.info("Normalized Neon JDBC URL: {}", dbUrl);
+                logger.info("Normalized Neon JDBC URL: {}", sanitizeUrlForLog(dbUrl));
             } catch (Exception ex) {
                 logger.debug("URI normalization note: {}", ex.getMessage());
                 if (!dbUrl.startsWith("jdbc:")) {
@@ -148,7 +151,7 @@ public class NeonDataSourceConfig {
             config.addDataSourceProperty("sslmode", "require");
 
             dataSource = new HikariDataSource(config);
-            logger.info("Successfully established HikariCP pool to Neon PostgreSQL: {}", dbUrl);
+            logger.info("Successfully established HikariCP pool to Neon PostgreSQL: {}", sanitizeUrlForLog(dbUrl));
 
             // Execute schema.sql to ensure tables exist
             executeSchemaInit();
@@ -157,6 +160,14 @@ public class NeonDataSourceConfig {
             isMockMode = false;
         } catch (Exception e) {
             logger.error("Failed to connect to Neon PostgreSQL. Falling back to Mock DB: {}", e.getMessage(), e);
+            if (dataSource != null && !dataSource.isClosed()) {
+                try {
+                    dataSource.close();
+                } catch (Exception closeEx) {
+                    logger.debug("Error closing partial HikariCP pool: {}", closeEx.getMessage());
+                }
+            }
+            dataSource = null;
             isMockMode = true;
             isInitialized = true;
         }
@@ -315,11 +326,20 @@ public class NeonDataSourceConfig {
         return statements;
     }
 
+    private static String sanitizeUrlForLog(String url) {
+        if (url == null) {
+            return "null";
+        }
+        return url.replaceAll("://[^/@]+@", "://***@");
+    }
+
     public static synchronized void close() {
         if (dataSource != null && !dataSource.isClosed()) {
             dataSource.close();
             logger.info("HikariCP connection pool closed.");
         }
+        dataSource = null;
+        isMockMode = false;
         isInitialized = false;
     }
 }

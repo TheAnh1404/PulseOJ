@@ -10,7 +10,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.List;
@@ -30,14 +29,22 @@ public class SubmissionDAO {
     private static final AtomicInteger SUBMISSION_ID_GEN = new AtomicInteger(1000);
 
     /**
-     * Persists a new submission in PENDING state.
+     * Persists a new submission in PENDING state using authoritative Master Server time.
      */
     public SubmissionDTO saveSubmission(SubmissionDTO submission) throws Exception {
+        if (submission == null || submission.getContestantId() == null || submission.getProblemId() == null
+                || submission.getLanguage() == null || submission.getSourceCode() == null) {
+            throw new IllegalArgumentException("Submission contestantId, problemId, language, and sourceCode must not be null");
+        }
+
+        // Enforce authoritative server clock so client clock skew cannot corrupt ICPC penalty
+        long serverNow = System.currentTimeMillis();
+        submission.setSubmittedAt(serverNow);
+        submission.setVerdict(Verdict.PENDING);
+
         if (NeonDataSourceConfig.isMockMode()) {
             int id = SUBMISSION_ID_GEN.incrementAndGet();
             submission.setId(id);
-            submission.setVerdict(Verdict.PENDING);
-            submission.setSubmittedAt(System.currentTimeMillis());
             MOCK_SUBMISSIONS.put(id, submission);
             return submission;
         }
@@ -51,12 +58,11 @@ public class SubmissionDAO {
             ps.setString(3, submission.getLanguage().name());
             ps.setString(4, submission.getSourceCode());
             ps.setString(5, Verdict.PENDING.name());
-            ps.setTimestamp(6, new Timestamp(submission.getSubmittedAt()));
+            ps.setTimestamp(6, new Timestamp(serverNow));
 
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
                     submission.setId(rs.getInt("id"));
-                    submission.setVerdict(Verdict.PENDING);
                     return submission;
                 }
             }
@@ -69,6 +75,10 @@ public class SubmissionDAO {
      */
     public void updateVerdict(int submissionId, Verdict verdict, long executionTimeMs,
                               long memoryUsedKb, String compilerOutput, String workerId) {
+        if (submissionId <= 0 || verdict == null) {
+            logger.warn("Ignoring updateVerdict with invalid args: submissionId={}, verdict={}", submissionId, verdict);
+            return;
+        }
         if (NeonDataSourceConfig.isMockMode()) {
             SubmissionDTO sub = MOCK_SUBMISSIONS.get(submissionId);
             if (sub != null) {
@@ -100,6 +110,9 @@ public class SubmissionDAO {
     }
 
     public SubmissionDTO getById(int submissionId) {
+        if (submissionId <= 0) {
+            return null;
+        }
         if (NeonDataSourceConfig.isMockMode()) {
             return MOCK_SUBMISSIONS.get(submissionId);
         }
@@ -125,6 +138,9 @@ public class SubmissionDAO {
 
     public List<SubmissionDTO> getByContestant(int contestantId) {
         List<SubmissionDTO> list = new ArrayList<>();
+        if (contestantId <= 0) {
+            return list;
+        }
         if (NeonDataSourceConfig.isMockMode()) {
             for (SubmissionDTO sub : MOCK_SUBMISSIONS.values()) {
                 if (sub.getContestantId() != null && sub.getContestantId() == contestantId) {
