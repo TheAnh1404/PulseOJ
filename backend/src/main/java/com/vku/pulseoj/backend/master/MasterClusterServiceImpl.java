@@ -27,7 +27,7 @@ public class MasterClusterServiceImpl extends UnicastRemoteObject implements IMa
     private final SubmissionDispatcher dispatcher;
     private final SubmissionDAO submissionDAO;
     private final MasterSubmissionServiceImpl masterSubmissionService;
-    private MasterUiListener uiListener;
+    private volatile MasterUiListener uiListener;
     private volatile ClusterMonitorListener monitorListener;
 
     public MasterClusterServiceImpl(SubmissionDispatcher dispatcher,
@@ -44,26 +44,7 @@ public class MasterClusterServiceImpl extends UnicastRemoteObject implements IMa
         if (aborted == null || aborted.getId() == null) {
             return;
         }
-        IClientCallbackService callback = masterSubmissionService.getCallbackForSubmission(aborted.getId());
-        if (callback != null) {
-            try {
-                callback.onSubmissionFinalVerdict(aborted);
-                logPacket(
-                        "RMI-CALLBACK",
-                        "Master:RMI/" + SERVICE_NAME,
-                        "Client(sub#" + aborted.getId() + ")",
-                        256,
-                        "onSubmissionFinalVerdict(#" + aborted.getId() + ")",
-                        "verdict=" + aborted.getVerdict()
-                );
-            } catch (RemoteException re) {
-                logger.warn("Failed to notify client of aborted submission #{}: {}", aborted.getId(), re.getMessage());
-            } catch (Exception e) {
-                logger.warn("Unexpected error notifying client of aborted submission #{}: {}", aborted.getId(), e.getMessage());
-            } finally {
-                masterSubmissionService.removeSubmissionCallback(aborted.getId());
-            }
-        }
+        deliverFinalVerdictWithFallback(aborted);
     }
 
     public void setUiListener(MasterUiListener listener) {
@@ -106,127 +87,273 @@ public class MasterClusterServiceImpl extends UnicastRemoteObject implements IMa
 
     @Override
     public void unregisterWorker(String workerId) throws RemoteException {
+        logPacket(
+                "RMI-CALL",
+                workerId != null ? workerId : "Worker",
+                "Master:RMI/" + SERVICE_NAME,
+                64,
+                "unregisterWorker(" + workerId + ")",
+                "workerId=" + workerId
+        );
         logger.info("Worker [{}] unregistered gracefully.", workerId);
         dispatcher.unregisterWorker(workerId);
     }
 
     @Override
     public void reportTestProgress(JudgeResultDTO result) throws RemoteException {
+        if (result == null || result.getSubmissionId() == null) {
+            logger.warn("Ignoring malformed reportTestProgress with null payload or submissionId.");
+            return;
+        }
+
+        int submissionId = result.getSubmissionId();
+        String workerId = result.getWorkerId();
+
         logPacket(
                 "RMI-CALL",
-                result.getWorkerId() != null ? result.getWorkerId() : "Worker",
+                workerId != null ? workerId : "Worker",
                 "Master:RMI/" + SERVICE_NAME,
                 192,
-                "reportTestProgress(#" + result.getSubmissionId() + ")",
+                "reportTestProgress(#" + submissionId + ")",
                 "test " + result.getCurrentTestIndex() + "/" + result.getTotalTests() + " -> " + result.getVerdict()
         );
+
+        // Split-brain guard: ensure this worker still owns the in-flight submission
+        if (!dispatcher.isTaskAssignedToWorker(submissionId, workerId)) {
+            logger.warn("Ignoring stale/split-brain reportTestProgress for submission #{} from worker [{}] (current owner: {}).",
+                    submissionId, workerId, dispatcher.getAssignedWorker(submissionId));
+            return;
+        }
+
         logger.debug("Progress update: sub #{} test {}/{} -> {}",
-                result.getSubmissionId(), result.getCurrentTestIndex(), result.getTotalTests(), result.getVerdict());
+                submissionId, result.getCurrentTestIndex(), result.getTotalTests(), result.getVerdict());
 
         // Notify UI
-        if (uiListener != null) {
-            uiListener.onTestProgressUpdate(result);
+        MasterUiListener listener = this.uiListener;
+        if (listener != null) {
+            listener.onTestProgressUpdate(result);
         }
 
-        // Forward to client callback
-        IClientCallbackService callback = masterSubmissionService.getCallbackForSubmission(result.getSubmissionId());
-        if (callback != null) {
-            try {
-                callback.onTestProgress(result);
-                logPacket(
-                        "RMI-CALLBACK",
-                        "Master:RMI/" + SERVICE_NAME,
-                        "Client(sub#" + result.getSubmissionId() + ")",
-                        192,
-                        "onTestProgress(#" + result.getSubmissionId() + ")",
-                        "test " + result.getCurrentTestIndex() + "/" + result.getTotalTests() + " -> " + result.getVerdict()
-                );
-            } catch (RemoteException re) {
-                logger.warn("Client callback unreachable while reporting test progress for submission #{} (test {}/{}): {}. Removing dead submission callback.",
-                        result.getSubmissionId(), result.getCurrentTestIndex(), result.getTotalTests(), re.getMessage());
-                masterSubmissionService.removeSubmissionCallback(result.getSubmissionId());
-            } catch (Exception e) {
-                logger.warn("Failed to push test progress for submission #{} to client: {}",
-                        result.getSubmissionId(), e.getMessage());
-            }
-        }
+        // Forward to client callback with reconnect fallback
+        deliverTestProgressWithFallback(submissionId, result);
     }
 
     @Override
     public void reportFinalVerdict(SubmissionDTO completedSubmission) throws RemoteException {
+        if (completedSubmission == null || completedSubmission.getId() == null) {
+            logger.warn("Ignoring malformed reportFinalVerdict with null payload or submissionId.");
+            return;
+        }
+
+        int submissionId = completedSubmission.getId();
+        String workerId = completedSubmission.getWorkerId();
+
         logPacket(
                 "RMI-CALL",
-                completedSubmission.getWorkerId() != null ? completedSubmission.getWorkerId() : "Worker",
+                workerId != null ? workerId : "Worker",
                 "Master:RMI/" + SERVICE_NAME,
                 256,
-                "reportFinalVerdict(#" + completedSubmission.getId() + ")",
+                "reportFinalVerdict(#" + submissionId + ")",
                 "verdict=" + completedSubmission.getVerdict() + ", time=" + completedSubmission.getExecutionTimeMs() + "ms"
         );
+
+        // Split-brain guard: atomically verify ownership and mark worker available again
+        if (!dispatcher.claimTaskCompletion(submissionId, workerId)) {
+            logger.warn("Ignoring stale/split-brain reportFinalVerdict for submission #{} from worker [{}] (current owner: {}).",
+                    submissionId, workerId, dispatcher.getAssignedWorker(submissionId));
+            return;
+        }
+
         logger.info("Final verdict for submission #{}: {} ({} ms, {} KB) judged by [{}]",
-                completedSubmission.getId(), completedSubmission.getVerdict(),
+                submissionId, completedSubmission.getVerdict(),
                 completedSubmission.getExecutionTimeMs(), completedSubmission.getMemoryUsedKb(),
-                completedSubmission.getWorkerId());
+                workerId);
 
         // 1. Update Neon PostgreSQL
         submissionDAO.updateVerdict(
-                completedSubmission.getId(),
+                submissionId,
                 completedSubmission.getVerdict(),
                 completedSubmission.getExecutionTimeMs(),
                 completedSubmission.getMemoryUsedKb(),
                 completedSubmission.getCompilerOutput(),
-                completedSubmission.getWorkerId()
+                workerId
         );
 
-        // 2. Mark worker available again
-        dispatcher.onTaskCompleted(completedSubmission.getId(), completedSubmission.getWorkerId());
-
-        // 3. Notify Master UI
-        if (uiListener != null) {
-            uiListener.onSubmissionCompleted(completedSubmission);
+        // 2. Notify Master UI
+        MasterUiListener listener = this.uiListener;
+        if (listener != null) {
+            listener.onSubmissionCompleted(completedSubmission);
         }
 
-        // 4. Push final verdict to client callback
-        IClientCallbackService callback = masterSubmissionService.getCallbackForSubmission(completedSubmission.getId());
-        if (callback != null) {
+        // 3. Push final verdict to client callback (with reconnect fallback)
+        deliverFinalVerdictWithFallback(completedSubmission);
+
+        // 4. Broadcast updated scoreboard to all connected clients
+        broadcastScoreboard();
+    }
+
+    private Integer resolveContestantId(int submissionId, Integer directContestantId) {
+        if (directContestantId != null && directContestantId > 0) {
+            return directContestantId;
+        }
+        Integer tracked = masterSubmissionService.getContestantIdForSubmission(submissionId);
+        if (tracked != null && tracked > 0) {
+            return tracked;
+        }
+        SubmissionDTO inFlight = dispatcher.getInFlightSubmission(submissionId);
+        if (inFlight != null && inFlight.getContestantId() != null && inFlight.getContestantId() > 0) {
+            return inFlight.getContestantId();
+        }
+        return null;
+    }
+
+    private void deliverTestProgressWithFallback(int submissionId, JudgeResultDTO result) {
+        Integer contestantId = resolveContestantId(submissionId, null);
+        IClientCallbackService primary = masterSubmissionService.getCallbackForSubmission(submissionId);
+        IClientCallbackService tried = null;
+
+        if (primary != null) {
+            tried = primary;
             try {
-                callback.onSubmissionFinalVerdict(completedSubmission);
+                primary.onTestProgress(result);
                 logPacket(
                         "RMI-CALLBACK",
                         "Master:RMI/" + SERVICE_NAME,
-                        "Client(sub#" + completedSubmission.getId() + ")",
-                        256,
-                        "onSubmissionFinalVerdict(#" + completedSubmission.getId() + ")",
-                        "verdict=" + completedSubmission.getVerdict()
+                        "Client(sub#" + submissionId + ")",
+                        192,
+                        "onTestProgress(#" + submissionId + ")",
+                        "test " + result.getCurrentTestIndex() + "/" + result.getTotalTests() + " -> " + result.getVerdict()
                 );
+                return;
+            } catch (RemoteException re) {
+                logger.warn("Primary submission callback unreachable for sub #{} (test {}/{}): {}. Cleaning dead stub and checking contestant fallback.",
+                        submissionId, result.getCurrentTestIndex(), result.getTotalTests(), re.getMessage());
+                masterSubmissionService.removeSubmissionCallback(submissionId, primary);
+                if (contestantId != null) {
+                    masterSubmissionService.removeClientCallback(contestantId, primary);
+                }
             } catch (Exception e) {
-                logger.warn("Failed to push final verdict to client: {}", e.getMessage());
+                logger.warn("Failed to push test progress for submission #{} to client: {}",
+                        submissionId, e.getMessage());
+                return;
             }
-            masterSubmissionService.removeSubmissionCallback(completedSubmission.getId());
         }
 
-        // 5. Broadcast updated scoreboard to all connected clients
-        broadcastScoreboard();
+        if (contestantId == null) {
+            return;
+        }
+
+        IClientCallbackService fallback = masterSubmissionService.getClientCallback(contestantId);
+        if (fallback == null || (tried != null && fallback.equals(tried))) {
+            return;
+        }
+
+        try {
+            fallback.onTestProgress(result);
+            masterSubmissionService.updateSubmissionCallback(submissionId, fallback);
+            logPacket(
+                    "RMI-CALLBACK",
+                    "Master:RMI/" + SERVICE_NAME,
+                    "Client#" + contestantId + "(sub#" + submissionId + ")",
+                    192,
+                    "onTestProgress(#" + submissionId + ")",
+                    "test " + result.getCurrentTestIndex() + "/" + result.getTotalTests() + " -> " + result.getVerdict()
+            );
+        } catch (RemoteException re) {
+            logger.warn("Fallback client callback for contestant #{} unreachable on test progress for sub #{}: {}. Removing dead stub.",
+                    contestantId, submissionId, re.getMessage());
+            masterSubmissionService.removeClientCallback(contestantId, fallback);
+        } catch (Exception e) {
+            logger.warn("Failed to push test progress via fallback callback for sub #{}: {}",
+                    submissionId, e.getMessage());
+        }
+    }
+
+    private void deliverFinalVerdictWithFallback(SubmissionDTO completedSubmission) {
+        int submissionId = completedSubmission.getId();
+        Integer contestantId = resolveContestantId(submissionId, completedSubmission.getContestantId());
+        IClientCallbackService primary = masterSubmissionService.getCallbackForSubmission(submissionId);
+        IClientCallbackService tried = null;
+
+        try {
+            if (primary != null) {
+                tried = primary;
+                try {
+                    primary.onSubmissionFinalVerdict(completedSubmission);
+                    logPacket(
+                            "RMI-CALLBACK",
+                            "Master:RMI/" + SERVICE_NAME,
+                            "Client(sub#" + submissionId + ")",
+                            256,
+                            "onSubmissionFinalVerdict(#" + submissionId + ")",
+                            "verdict=" + completedSubmission.getVerdict()
+                    );
+                    return;
+                } catch (RemoteException re) {
+                    logger.warn("Primary submission callback unreachable for final verdict of sub #{}: {}. Checking contestant fallback.",
+                            submissionId, re.getMessage());
+                    if (contestantId != null) {
+                        masterSubmissionService.removeClientCallback(contestantId, primary);
+                    }
+                } catch (Exception e) {
+                    logger.warn("Failed to push final verdict to client for sub #{}: {}", submissionId, e.getMessage());
+                    return;
+                }
+            }
+
+            if (contestantId == null) {
+                return;
+            }
+
+            IClientCallbackService fallback = masterSubmissionService.getClientCallback(contestantId);
+            if (fallback == null || (tried != null && fallback.equals(tried))) {
+                return;
+            }
+
+            try {
+                fallback.onSubmissionFinalVerdict(completedSubmission);
+                logPacket(
+                        "RMI-CALLBACK",
+                        "Master:RMI/" + SERVICE_NAME,
+                        "Client#" + contestantId + "(sub#" + submissionId + ")",
+                        256,
+                        "onSubmissionFinalVerdict(#" + submissionId + ")",
+                        "verdict=" + completedSubmission.getVerdict()
+                );
+            } catch (RemoteException re) {
+                logger.warn("Fallback client callback for contestant #{} unreachable on final verdict for sub #{}: {}. Removing dead stub.",
+                        contestantId, submissionId, re.getMessage());
+                masterSubmissionService.removeClientCallback(contestantId, fallback);
+            } catch (Exception e) {
+                logger.warn("Failed to push final verdict via fallback callback for sub #{}: {}",
+                        submissionId, e.getMessage());
+            }
+        } finally {
+            masterSubmissionService.removeSubmissionCallback(submissionId);
+        }
     }
 
     private void broadcastScoreboard() {
         try {
             List<ScoreboardRowDTO> scoreboard = masterSubmissionService.getScoreboard();
             for (java.util.Map.Entry<Integer, IClientCallbackService> entry : masterSubmissionService.getAllClientCallbacks().entrySet()) {
+                Integer contestantId = entry.getKey();
+                IClientCallbackService callback = entry.getValue();
                 try {
-                    entry.getValue().onScoreboardUpdated(scoreboard);
+                    callback.onScoreboardUpdated(scoreboard);
                     logPacket(
                             "RMI-CALLBACK",
                             "Master:RMI/" + SERVICE_NAME,
-                            "Client#" + entry.getKey(),
+                            "Client#" + contestantId,
                             scoreboard != null ? scoreboard.size() * 64 + 64 : 64,
                             "onScoreboardUpdated",
                             "rows=" + (scoreboard != null ? scoreboard.size() : 0)
                     );
                 } catch (RemoteException re) {
-                    logger.info("Client stub for contestant #{} is disconnected. Removing dead callback.", entry.getKey());
-                    masterSubmissionService.removeClientCallback(entry.getKey());
+                    logger.info("Client stub for contestant #{} is disconnected. Removing dead callback.", contestantId);
+                    masterSubmissionService.removeClientCallback(contestantId, callback);
                 } catch (Exception e) {
-                    logger.debug("Non-critical error broadcasting scoreboard to client #{}: {}", entry.getKey(), e.getMessage());
+                    logger.debug("Non-critical error broadcasting scoreboard to client #{}: {}", contestantId, e.getMessage());
                 }
             }
         } catch (Exception e) {

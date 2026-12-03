@@ -37,15 +37,15 @@ public class MasterBackendController {
     private final SubmissionDAO submissionDAO;
     private final SubmissionDispatcher dispatcher;
 
-    private MasterSubmissionServiceImpl masterSubmissionService;
-    private MasterClusterServiceImpl masterClusterService;
-    private UdpDiscoveryServer discoveryServer;
-    private UdpHeartbeatWatchdog heartbeatWatchdog;
+    private volatile MasterSubmissionServiceImpl masterSubmissionService;
+    private volatile MasterClusterServiceImpl masterClusterService;
+    private volatile UdpDiscoveryServer discoveryServer;
+    private volatile UdpHeartbeatWatchdog heartbeatWatchdog;
 
     private Registry rmiRegistry;
-    private String serverIp;
-    private int rmiPort = 1099;
-    private boolean isRunning = false;
+    private volatile String serverIp;
+    private volatile int rmiPort = 1099;
+    private volatile boolean isRunning = false;
 
     public MasterBackendController() {
         // Initialize Neon PostgreSQL Connection Pool
@@ -63,61 +63,72 @@ public class MasterBackendController {
         this.rmiPort = port;
         this.serverIp = NetworkUtils.configureRmiHostname();
 
-        // 1. Start Dispatcher
-        dispatcher.setUiListener(uiListener);
-        dispatcher.start();
-
-        // 2. Export RMI Services
-        masterSubmissionService = new MasterSubmissionServiceImpl(contestantDAO, problemDAO, submissionDAO, dispatcher);
-        masterSubmissionService.setMonitorListener(monitorListener);
-        masterClusterService = new MasterClusterServiceImpl(dispatcher, submissionDAO, masterSubmissionService);
-        masterClusterService.setUiListener(uiListener);
-        masterClusterService.setMonitorListener(monitorListener);
-
         try {
-            rmiRegistry = LocateRegistry.createRegistry(rmiPort);
-            logger.info("Created in-process RMI registry on port {}", rmiPort);
+            // 1. Start Dispatcher
+            dispatcher.setUiListener(uiListener);
+            dispatcher.setMonitorListener(monitorListener);
+            dispatcher.start();
+
+            // 2. Export RMI Services
+            masterSubmissionService = new MasterSubmissionServiceImpl(contestantDAO, problemDAO, submissionDAO, dispatcher);
+            masterSubmissionService.setMonitorListener(monitorListener);
+            masterClusterService = new MasterClusterServiceImpl(dispatcher, submissionDAO, masterSubmissionService);
+            masterClusterService.setUiListener(uiListener);
+            masterClusterService.setMonitorListener(monitorListener);
+
+            try {
+                rmiRegistry = LocateRegistry.createRegistry(rmiPort);
+                logger.info("Created in-process RMI registry on port {}", rmiPort);
+            } catch (Exception e) {
+                rmiRegistry = LocateRegistry.getRegistry(rmiPort);
+                logger.info("Using existing RMI registry on port {}", rmiPort);
+            }
+
+            rmiRegistry.rebind(IMasterSubmissionService.SERVICE_NAME, masterSubmissionService);
+            rmiRegistry.rebind(IMasterClusterService.SERVICE_NAME, masterClusterService);
+            logger.info("Bound RMI Services: {} and {}", IMasterSubmissionService.SERVICE_NAME, IMasterClusterService.SERVICE_NAME);
+
+            // 3. Start UDP Discovery Server (8888)
+            discoveryServer = new UdpDiscoveryServer(serverIp, rmiPort);
+            discoveryServer.setMonitorListener(monitorListener);
+            discoveryServer.start();
+
+            // 4. Start UDP Heartbeat Watchdog (8889)
+            heartbeatWatchdog = new UdpHeartbeatWatchdog(dispatcher);
+            heartbeatWatchdog.setMonitorListener(monitorListener);
+            heartbeatWatchdog.start();
+
+            isRunning = true;
+            if (uiListener != null) {
+                uiListener.onServerLog("Master Server running on IP: " + serverIp + " (RMI: " + rmiPort + ")");
+            }
         } catch (Exception e) {
-            rmiRegistry = LocateRegistry.getRegistry(rmiPort);
-            logger.info("Using existing RMI registry on port {}", rmiPort);
-        }
-
-        rmiRegistry.rebind(IMasterSubmissionService.SERVICE_NAME, masterSubmissionService);
-        rmiRegistry.rebind(IMasterClusterService.SERVICE_NAME, masterClusterService);
-        logger.info("Bound RMI Services: {} and {}", IMasterSubmissionService.SERVICE_NAME, IMasterClusterService.SERVICE_NAME);
-
-        // 3. Start UDP Discovery Server (8888)
-        discoveryServer = new UdpDiscoveryServer(serverIp, rmiPort);
-        discoveryServer.setMonitorListener(monitorListener);
-        discoveryServer.start();
-
-        // 4. Start UDP Heartbeat Watchdog (8889)
-        heartbeatWatchdog = new UdpHeartbeatWatchdog(dispatcher);
-        heartbeatWatchdog.setMonitorListener(monitorListener);
-        heartbeatWatchdog.start();
-
-        isRunning = true;
-        if (uiListener != null) {
-            uiListener.onServerLog("Master Server running on IP: " + serverIp + " (RMI: " + rmiPort + ")");
+            logger.error("Master Server startup failed; rolling back partially started components: {}", e.getMessage(), e);
+            cleanupStartedComponents();
+            throw e;
         }
     }
 
-    public synchronized void stopServer() {
-        if (!isRunning) return;
-
-        if (discoveryServer != null) discoveryServer.stop();
-        if (heartbeatWatchdog != null) heartbeatWatchdog.stop();
-        if (dispatcher != null) dispatcher.stop();
-
+    private void cleanupStartedComponents() {
+        if (discoveryServer != null) {
+            discoveryServer.stop();
+            discoveryServer = null;
+        }
+        if (heartbeatWatchdog != null) {
+            heartbeatWatchdog.stop();
+            heartbeatWatchdog = null;
+        }
+        if (dispatcher != null) {
+            dispatcher.stop();
+        }
         try {
             if (rmiRegistry != null) {
                 rmiRegistry.unbind(IMasterSubmissionService.SERVICE_NAME);
                 rmiRegistry.unbind(IMasterClusterService.SERVICE_NAME);
             }
         } catch (Exception e) {
-            logger.debug("Error unbinding RMI services during stop: {}", e.getMessage());
+            logger.debug("Error unbinding RMI services during cleanup: {}", e.getMessage());
         }
-
         if (masterSubmissionService != null) {
             try {
                 UnicastRemoteObject.unexportObject(masterSubmissionService, true);
@@ -126,7 +137,6 @@ public class MasterBackendController {
             }
             masterSubmissionService = null;
         }
-
         if (masterClusterService != null) {
             try {
                 UnicastRemoteObject.unexportObject(masterClusterService, true);
@@ -135,7 +145,12 @@ public class MasterBackendController {
             }
             masterClusterService = null;
         }
+    }
 
+    public synchronized void stopServer() {
+        if (!isRunning) return;
+
+        cleanupStartedComponents();
         NeonDataSourceConfig.close();
         isRunning = false;
         logger.info("Master Server stopped.");

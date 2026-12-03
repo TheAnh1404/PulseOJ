@@ -36,10 +36,13 @@ public class MasterSubmissionServiceImpl extends UnicastRemoteObject implements 
     private final ProblemDAO problemDAO;
     private final SubmissionDAO submissionDAO;
     private final SubmissionDispatcher dispatcher;
-    private final long contestStartTime = System.currentTimeMillis();
+    private volatile long contestStartTime = System.currentTimeMillis();
+    private volatile boolean explicitContestStartTime = false;
 
     // Map submissionId -> Client callback stub
     private final Map<Integer, IClientCallbackService> submissionCallbacks = new ConcurrentHashMap<>();
+    // Map submissionId -> contestantId (retained until final verdict/abort so reconnect fallback works)
+    private final Map<Integer, Integer> submissionContestants = new ConcurrentHashMap<>();
     // Map contestantId -> Client callback stub
     private final Map<Integer, IClientCallbackService> clientCallbacks = new ConcurrentHashMap<>();
     private volatile ClusterMonitorListener monitorListener;
@@ -53,6 +56,18 @@ public class MasterSubmissionServiceImpl extends UnicastRemoteObject implements 
         this.problemDAO = problemDAO;
         this.submissionDAO = submissionDAO;
         this.dispatcher = dispatcher;
+    }
+
+    public long getContestStartTime() {
+        return contestStartTime;
+    }
+
+    public void setContestStartTime(long contestStartTime) {
+        if (contestStartTime <= 0) {
+            throw new IllegalArgumentException("contestStartTime must be positive");
+        }
+        this.contestStartTime = contestStartTime;
+        this.explicitContestStartTime = true;
     }
 
     public void setMonitorListener(ClusterMonitorListener listener) {
@@ -101,6 +116,52 @@ public class MasterSubmissionServiceImpl extends UnicastRemoteObject implements 
     }
 
     @Override
+    public void registerCallback(int contestantId, IClientCallbackService callback) throws RemoteException {
+        logPacket(
+                "RMI-CALL",
+                "Client#" + contestantId,
+                "Master:RMI/" + SERVICE_NAME,
+                96,
+                "registerCallback(#" + contestantId + ")",
+                "contestantId=" + contestantId + ", callbackPresent=" + (callback != null)
+        );
+        if (callback == null) {
+            logger.debug("Ignoring registerCallback with null stub for contestant #{}", contestantId);
+            return;
+        }
+        if (contestantId <= 0) {
+            throw new RemoteException("Invalid contestant ID: " + contestantId);
+        }
+        ContestantDTO contestant = contestantDAO.getById(contestantId);
+        if (contestant == null || contestant.isLocked()) {
+            throw new RemoteException("Tài khoản thí sinh đã bị khóa hoặc không tồn tại.");
+        }
+        clientCallbacks.put(contestantId, callback);
+        logger.info("Registered reverse RMI callback for contestant #{} ({}).", contestantId, contestant.getUsername());
+    }
+
+    @Override
+    public void unregisterCallback(int contestantId, IClientCallbackService callback) throws RemoteException {
+        logPacket(
+                "RMI-CALL",
+                "Client#" + contestantId,
+                "Master:RMI/" + SERVICE_NAME,
+                64,
+                "unregisterCallback(#" + contestantId + ")",
+                "contestantId=" + contestantId
+        );
+        if (contestantId <= 0 || callback == null) {
+            return;
+        }
+        boolean removed = clientCallbacks.remove(contestantId, callback);
+        if (removed) {
+            logger.info("Unregistered reverse RMI callback for contestant #{}.", contestantId);
+        } else {
+            logger.debug("Ignored stale unregisterCallback for contestant #{} (newer callback active).", contestantId);
+        }
+    }
+
+    @Override
     public List<ProblemDTO> getAllProblems() throws RemoteException {
         return problemDAO.getAllProblems();
     }
@@ -129,15 +190,23 @@ public class MasterSubmissionServiceImpl extends UnicastRemoteObject implements 
                         + ", lang=" + (submission != null ? submission.getLanguage() : null)
         );
 
-        if (submission != null && submission.getContestantId() != null) {
-            ContestantDTO contestant = contestantDAO.getById(submission.getContestantId());
-            if (contestant == null || contestant.isLocked()) {
-                throw new RemoteException("Tài khoản thí sinh đã bị khóa hoặc không tồn tại.");
-            }
+        if (submission == null || submission.getContestantId() == null) {
+            throw new RemoteException("Submission payload and contestantId must not be null.");
+        }
+
+        ContestantDTO contestant = contestantDAO.getById(submission.getContestantId());
+        if (contestant == null || contestant.isLocked()) {
+            throw new RemoteException("Tài khoản thí sinh đã bị khóa hoặc không tồn tại.");
+        }
+        if (submission.getContestantUsername() == null || submission.getContestantUsername().isBlank()) {
+            submission.setContestantUsername(contestant.getUsername());
         }
 
         try {
             SubmissionDTO saved = submissionDAO.saveSubmission(submission);
+            if (saved.getContestantId() != null) {
+                submissionContestants.put(saved.getId(), saved.getContestantId());
+            }
             if (callback != null) {
                 submissionCallbacks.put(saved.getId(), callback);
                 if (saved.getContestantId() != null) {
@@ -168,7 +237,15 @@ public class MasterSubmissionServiceImpl extends UnicastRemoteObject implements 
     public List<ScoreboardRowDTO> getScoreboard() throws RemoteException {
         List<ContestantDTO> contestants = contestantDAO.getAllContestants();
         List<SubmissionDTO> submissions = submissionDAO.getAllSubmissions();
-        return IcpcScoreboardCalculator.calculate(contestants, submissions, contestStartTime);
+        long effectiveStartTime = contestStartTime;
+        if (!explicitContestStartTime) {
+            for (SubmissionDTO sub : submissions) {
+                if (sub != null && sub.getSubmittedAt() > 0 && sub.getSubmittedAt() < effectiveStartTime) {
+                    effectiveStartTime = sub.getSubmittedAt();
+                }
+            }
+        }
+        return IcpcScoreboardCalculator.calculate(contestants, submissions, effectiveStartTime);
     }
 
     @Override
@@ -180,16 +257,45 @@ public class MasterSubmissionServiceImpl extends UnicastRemoteObject implements 
         return submissionCallbacks.get(submissionId);
     }
 
+    public void updateSubmissionCallback(int submissionId, IClientCallbackService callback) {
+        if (callback != null) {
+            submissionCallbacks.put(submissionId, callback);
+        }
+    }
+
+    public Integer getContestantIdForSubmission(int submissionId) {
+        return submissionContestants.get(submissionId);
+    }
+
+    public IClientCallbackService getClientCallback(int contestantId) {
+        return clientCallbacks.get(contestantId);
+    }
+
     public Map<Integer, IClientCallbackService> getAllClientCallbacks() {
         return clientCallbacks;
     }
 
     public void removeSubmissionCallback(int submissionId) {
         submissionCallbacks.remove(submissionId);
+        submissionContestants.remove(submissionId);
+    }
+
+    public boolean removeSubmissionCallback(int submissionId, IClientCallbackService expectedCallback) {
+        if (expectedCallback == null) {
+            return false;
+        }
+        return submissionCallbacks.remove(submissionId, expectedCallback);
     }
 
     public void removeClientCallback(int contestantId) {
         clientCallbacks.remove(contestantId);
+    }
+
+    public boolean removeClientCallback(int contestantId, IClientCallbackService expectedCallback) {
+        if (expectedCallback == null) {
+            return false;
+        }
+        return clientCallbacks.remove(contestantId, expectedCallback);
     }
 
     /**

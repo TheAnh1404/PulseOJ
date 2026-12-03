@@ -16,6 +16,14 @@ public interface MasterUiListener {
     void onSubmissionQueued(SubmissionDTO submission);
 
     /**
+     * Fired when an in-flight submission is recovered from a failed worker and re-queued.
+     * Defaults to {@link #onSubmissionQueued(SubmissionDTO)} for backwards compatibility.
+     */
+    default void onSubmissionRequeued(SubmissionDTO submission, String failedWorkerId, int retryAttempt) {
+        onSubmissionQueued(submission);
+    }
+
+    /**
      * Fired when a submission task is dispatched to a specific worker.
      */
     void onSubmissionDispatched(int submissionId, String workerId);
