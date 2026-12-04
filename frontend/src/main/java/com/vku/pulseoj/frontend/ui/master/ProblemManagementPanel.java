@@ -28,6 +28,11 @@ import java.awt.Color;
 import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.Font;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -40,6 +45,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class ProblemManagementPanel extends JPanel {
 
     private static final Logger logger = LoggerFactory.getLogger(ProblemManagementPanel.class);
+    private static final DateTimeFormatter INPUT_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+    private static final DateTimeFormatter SHORT_TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm dd/MM");
     private final MasterBackendController controller;
     private final AtomicInteger selectionRequestSeq = new AtomicInteger(0);
 
@@ -69,7 +76,7 @@ public class ProblemManagementPanel extends JPanel {
         setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
 
         // 1. Problems Table (Left)
-        String[] problemCols = {"ID", "Mã", "Tên Đề Bài", "TL (ms)", "ML (MB)"};
+        String[] problemCols = {"ID", "Mã", "Tên Đề Bài", "TL (ms)", "ML (MB)", "Lịch Mở / Đóng"};
         problemsModel = new DefaultTableModel(problemCols, 0) {
             @Override
             public boolean isCellEditable(int r, int c) { return false; }
@@ -77,18 +84,43 @@ public class ProblemManagementPanel extends JPanel {
         problemsTable = new JTable(problemsModel);
         problemsTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         problemsTable.setRowHeight(30);
-        problemsTable.getColumnModel().getColumn(0).setPreferredWidth(38);
-        problemsTable.getColumnModel().getColumn(1).setPreferredWidth(85);
-        problemsTable.getColumnModel().getColumn(2).setPreferredWidth(170);
-        problemsTable.getColumnModel().getColumn(3).setPreferredWidth(60);
-        problemsTable.getColumnModel().getColumn(4).setPreferredWidth(60);
+        problemsTable.getColumnModel().getColumn(0).setPreferredWidth(36);
+        problemsTable.getColumnModel().getColumn(1).setPreferredWidth(78);
+        problemsTable.getColumnModel().getColumn(2).setPreferredWidth(150);
+        problemsTable.getColumnModel().getColumn(3).setPreferredWidth(55);
+        problemsTable.getColumnModel().getColumn(4).setPreferredWidth(55);
+        problemsTable.getColumnModel().getColumn(5).setPreferredWidth(145);
+        problemsTable.getColumnModel().getColumn(5).setCellRenderer(new DefaultTableCellRenderer() {
+            @Override
+            public Component getTableCellRendererComponent(JTable table, Object value, boolean isSelected, boolean hasFocus, int row, int column) {
+                Component c = super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column);
+                if (!isSelected) {
+                    String text = (value != null) ? value.toString() : "";
+                    if (text.startsWith("Đang mở")) {
+                        c.setForeground(new Color(5, 150, 105));
+                        c.setBackground(new Color(236, 253, 245));
+                    } else if (text.startsWith("Sắp mở")) {
+                        c.setForeground(new Color(180, 83, 9));
+                        c.setBackground(new Color(254, 243, 199));
+                    } else if (text.startsWith("Đã đóng")) {
+                        c.setForeground(new Color(220, 38, 38));
+                        c.setBackground(new Color(254, 242, 242));
+                    } else {
+                        c.setForeground(new Color(51, 65, 85));
+                        c.setBackground(new Color(241, 245, 249));
+                    }
+                    c.setFont(c.getFont().deriveFont(Font.BOLD, 11f));
+                }
+                return c;
+            }
+        });
 
         JPanel leftPanel = new JPanel(new BorderLayout(5, 5));
         leftPanel.setBorder(BorderFactory.createTitledBorder("Danh Sách Đề Bài Kỳ Thi"));
         JScrollPane leftScroll = new JScrollPane(problemsTable);
         leftScroll.setBorder(BorderFactory.createLineBorder(new Color(226, 232, 240), 1));
         leftPanel.add(leftScroll, BorderLayout.CENTER);
-        leftPanel.setPreferredSize(new Dimension(445, 500));
+        leftPanel.setPreferredSize(new Dimension(520, 500));
 
         // 2. Right Panel (Problem details & Test Cases)
         JPanel rightPanel = new JPanel(new BorderLayout(5, 5));
@@ -156,7 +188,7 @@ public class ProblemManagementPanel extends JPanel {
 
         // Split Left and Right
         JSplitPane mainSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, leftPanel, rightPanel);
-        mainSplit.setResizeWeight(0.35);
+        mainSplit.setResizeWeight(0.42);
         add(mainSplit, BorderLayout.CENTER);
 
         // 3. Bottom Toolbar
@@ -228,11 +260,17 @@ public class ProblemManagementPanel extends JPanel {
                 List<ProblemDTO> list = controller.getAllProblems();
                 SwingUtilities.invokeLater(() -> {
                     problemsModel.setRowCount(0);
+                    long nowMs = System.currentTimeMillis();
                     int rowToSelect = -1;
                     for (int i = 0; i < list.size(); i++) {
                         ProblemDTO p = list.get(i);
                         problemsModel.addRow(new Object[]{
-                                p.getId(), p.getCode(), p.getTitle(), p.getTimeLimitMs(), p.getMemoryLimitMb()
+                                p.getId(),
+                                p.getCode(),
+                                p.getTitle(),
+                                p.getTimeLimitMs(),
+                                p.getMemoryLimitMb(),
+                                formatScheduleBadge(p, nowMs)
                         });
                         if (selectProblemId != null && selectProblemId.equals(p.getId())) {
                             rowToSelect = i;
@@ -288,8 +326,12 @@ public class ProblemManagementPanel extends JPanel {
                             : new ProblemDTO(id, fallbackCode, fallbackTitle, "", fallbackTl, fallbackMl);
                     currentSelectedProblem = selected;
                     currentTestCases = safeTests;
-                    lblProblemDetails.setText(String.format("[%s] %s | Time: %d ms | Mem: %d MB",
-                            selected.getCode(), selected.getTitle(), selected.getTimeLimitMs(), selected.getMemoryLimitMb()));
+                    String scheduleSummary = formatScheduleDetails(selected, System.currentTimeMillis());
+                    String detailText = String.format("[%s] %s | Time: %d ms | Mem: %d MB | %s",
+                            selected.getCode(), selected.getTitle(), selected.getTimeLimitMs(),
+                            selected.getMemoryLimitMb(), scheduleSummary);
+                    lblProblemDetails.setText(detailText);
+                    lblProblemDetails.setToolTipText(detailText);
 
                     if (selected.getDescription() != null && !selected.getDescription().isEmpty()) {
                         txtDescription.setText(selected.getDescription());
@@ -346,10 +388,48 @@ public class ProblemManagementPanel extends JPanel {
         txtDesc.setLineWrap(true);
         txtDesc.setWrapStyleWord(true);
 
+        JTextField txtAvailableFrom = new JTextField(
+                isEdit && existingProblem.getAvailableFrom() != null
+                        ? formatDateTime(existingProblem.getAvailableFrom(), INPUT_TIME_FORMAT)
+                        : "",
+                18
+        );
+        JTextField txtAvailableUntil = new JTextField(
+                isEdit && existingProblem.getAvailableUntil() != null
+                        ? formatDateTime(existingProblem.getAvailableUntil(), INPUT_TIME_FORMAT)
+                        : "",
+                18
+        );
+
+        JPanel quickSchedulePanel = new JPanel(new MigLayout("insets 0, gap 6", "[][][]", "[]"));
+        JButton btnOpenNow60m = new JButton("Mở ngay +60 phút");
+        JButton btnOpenIn1mDemo = new JButton("Mở sau 1 phút (Demo)");
+        JButton btnClearSchedule = new JButton("Xóa giới hạn");
+
+        btnOpenNow60m.addActionListener(e -> {
+            txtAvailableFrom.setText("");
+            txtAvailableUntil.setText(formatDateTime(System.currentTimeMillis() + 60L * 60_000L, INPUT_TIME_FORMAT));
+        });
+        btnOpenIn1mDemo.addActionListener(e -> {
+            txtAvailableFrom.setText(formatDateTime(System.currentTimeMillis() + 60_000L, INPUT_TIME_FORMAT));
+            txtAvailableUntil.setText("");
+        });
+        btnClearSchedule.addActionListener(e -> {
+            txtAvailableFrom.setText("");
+            txtAvailableUntil.setText("");
+        });
+
+        quickSchedulePanel.add(btnOpenNow60m);
+        quickSchedulePanel.add(btnOpenIn1mDemo);
+        quickSchedulePanel.add(btnClearSchedule);
+
         dialog.add(new JLabel("Mã Đề Bài:")); dialog.add(txtCode, "wrap");
         dialog.add(new JLabel("Tên Đề Bài:")); dialog.add(txtTitle, "wrap");
         dialog.add(new JLabel("Giới Hạn Thời Gian (ms):")); dialog.add(txtTl, "wrap");
         dialog.add(new JLabel("Giới Hạn Bộ Nhớ (MB):")); dialog.add(txtMl, "wrap");
+        dialog.add(new JLabel("Mở từ (yyyy-MM-dd HH:mm, trống = mở ngay):")); dialog.add(txtAvailableFrom, "wrap");
+        dialog.add(new JLabel("Đóng lúc (yyyy-MM-dd HH:mm, trống = không giới hạn):")); dialog.add(txtAvailableUntil, "wrap");
+        dialog.add(new JLabel("Thiết Lập Nhanh:")); dialog.add(quickSchedulePanel, "wrap");
         dialog.add(new JLabel("Mô Tả Đề Bài:"), "top"); dialog.add(new JScrollPane(txtDesc), "wrap");
 
         JButton btnSave = new JButton(isEdit ? "Lưu Cập Nhật" : "+ Lưu Đề Bài");
@@ -375,6 +455,20 @@ public class ProblemManagementPanel extends JPanel {
                 return;
             }
 
+            Long availableFrom;
+            Long availableUntil;
+            try {
+                availableFrom = parseOptionalDateTime(txtAvailableFrom.getText(), "Mở từ");
+                availableUntil = parseOptionalDateTime(txtAvailableUntil.getText(), "Đóng lúc");
+            } catch (IllegalArgumentException ex) {
+                JOptionPane.showMessageDialog(dialog, ex.getMessage(), "Lỗi Nhập Liệu", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            if (availableFrom != null && availableUntil != null && availableUntil <= availableFrom) {
+                JOptionPane.showMessageDialog(dialog, "Thời gian 'Đóng lúc' phải lớn hơn thời gian 'Mở từ'.", "Lỗi Nhập Liệu", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+
             btnSave.setEnabled(false);
             ProblemDTO payload = new ProblemDTO(
                     isEdit ? existingProblem.getId() : null,
@@ -382,7 +476,9 @@ public class ProblemManagementPanel extends JPanel {
                     title,
                     txtDesc.getText(),
                     tl,
-                    ml
+                    ml,
+                    availableFrom,
+                    availableUntil
             );
             CompletableFuture.runAsync(() -> {
                 try {
@@ -407,6 +503,65 @@ public class ProblemManagementPanel extends JPanel {
         dialog.pack();
         dialog.setLocationRelativeTo(this);
         dialog.setVisible(true);
+    }
+
+    private static String formatDateTime(long epochMs, DateTimeFormatter formatter) {
+        return LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMs), ZoneId.systemDefault()).format(formatter);
+    }
+
+    private static Long parseOptionalDateTime(String input, String fieldLabel) {
+        String trimmed = (input != null) ? input.trim() : "";
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        try {
+            return LocalDateTime.parse(trimmed, INPUT_TIME_FORMAT)
+                    .atZone(ZoneId.systemDefault())
+                    .toInstant()
+                    .toEpochMilli();
+        } catch (DateTimeParseException ex) {
+            throw new IllegalArgumentException(fieldLabel + " phải có định dạng yyyy-MM-dd HH:mm (ví dụ: 2026-12-04 09:30).");
+        }
+    }
+
+    private static String formatScheduleBadge(ProblemDTO problem, long nowMs) {
+        if (problem.getAvailableFrom() == null && problem.getAvailableUntil() == null) {
+            return "Luôn mở";
+        }
+        String status = problem.getScheduleStatus(nowMs);
+        if ("UPCOMING".equals(status) && problem.getAvailableFrom() != null) {
+            return "Sắp mở (" + formatDateTime(problem.getAvailableFrom(), SHORT_TIME_FORMAT) + ")";
+        }
+        if ("CLOSED".equals(status) && problem.getAvailableUntil() != null) {
+            return "Đã đóng (" + formatDateTime(problem.getAvailableUntil(), SHORT_TIME_FORMAT) + ")";
+        }
+        if (problem.getAvailableUntil() != null) {
+            return "Đang mở (đến " + formatDateTime(problem.getAvailableUntil(), SHORT_TIME_FORMAT) + ")";
+        }
+        if (problem.getAvailableFrom() != null) {
+            return "Đang mở (từ " + formatDateTime(problem.getAvailableFrom(), SHORT_TIME_FORMAT) + ")";
+        }
+        return "Luôn mở";
+    }
+
+    private static String formatScheduleDetails(ProblemDTO problem, long nowMs) {
+        Long from = problem.getAvailableFrom();
+        Long until = problem.getAvailableUntil();
+        if (from == null && until == null) {
+            return "Lịch: Luôn mở";
+        }
+        String status = problem.getScheduleStatus(nowMs);
+        String statusLabel = "UPCOMING".equals(status) ? "Sắp mở"
+                : ("CLOSED".equals(status) ? "Đã đóng" : "Đang mở");
+        if (from != null && until != null) {
+            return "Lịch: " + formatDateTime(from, SHORT_TIME_FORMAT)
+                    + " → " + formatDateTime(until, SHORT_TIME_FORMAT)
+                    + " [" + statusLabel + "]";
+        }
+        if (from != null) {
+            return "Lịch: Mở từ " + formatDateTime(from, SHORT_TIME_FORMAT) + " [" + statusLabel + "]";
+        }
+        return "Lịch: Đóng lúc " + formatDateTime(until, SHORT_TIME_FORMAT) + " [" + statusLabel + "]";
     }
 
     private void deleteProblemAction() {
