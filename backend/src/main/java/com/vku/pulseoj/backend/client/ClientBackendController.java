@@ -1,6 +1,7 @@
 package com.vku.pulseoj.backend.client;
 
 import com.vku.pulseoj.backend.discovery.UdpDiscoveryClient;
+import com.vku.pulseoj.common.dto.ContestStateDTO;
 import com.vku.pulseoj.common.dto.ContestantDTO;
 import com.vku.pulseoj.common.dto.LoginRequestDTO;
 import com.vku.pulseoj.common.dto.LoginResponseDTO;
@@ -225,6 +226,28 @@ public class ClientBackendController {
             } catch (Exception e) {
                 logger.error("Failed to fetch problems: {}", e.getMessage());
                 return List.of();
+            }
+        }, getOrCreateExecutor());
+    }
+
+    /**
+     * Asynchronously fetches the active contest window and submission lock state from Master.
+     */
+    public CompletableFuture<ContestStateDTO> fetchContestStateAsync() {
+        return CompletableFuture.supplyAsync(() -> {
+            IMasterSubmissionService service = this.masterService;
+            if (service == null) {
+                return null;
+            }
+            try {
+                return service.getContestState();
+            } catch (RemoteException re) {
+                logger.error("Failed to fetch contest state from {}:{}: {}", lastMasterHost, lastMasterPort, re.getMessage());
+                markDisconnected("Mất kết nối Master: " + re.getMessage());
+                return null;
+            } catch (Exception e) {
+                logger.error("Failed to fetch contest state: {}", e.getMessage());
+                return null;
             }
         }, getOrCreateExecutor());
     }

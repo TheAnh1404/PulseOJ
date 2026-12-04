@@ -337,10 +337,13 @@ public class ClientNetworkCallbackTest {
         try {
             AtomicInteger calls = new AtomicInteger();
             AtomicReference<List<ScoreboardRowDTO>> boardRef = new AtomicReference<>();
+            AtomicReference<List<ProblemDTO>> problemsRef = new AtomicReference<>();
             cb.setUiListener(new ClientUiListener() {
                 @Override public void onTestProgress(JudgeResultDTO result) { calls.incrementAndGet(); }
                 @Override public void onFinalVerdict(SubmissionDTO submission) { calls.incrementAndGet(); }
                 @Override public void onScoreboardUpdated(List<ScoreboardRowDTO> scoreboard) { boardRef.set(scoreboard); }
+                @Override public void onProblemsUpdated(List<ProblemDTO> problems) { problemsRef.set(problems); }
+                @Override public void onContestStateUpdated(ContestStateDTO contestState) { calls.incrementAndGet(); }
                 @Override public void onBroadcastMessage(String message) { calls.incrementAndGet(); }
                 @Override public void onConnectionStateChanged(boolean connected, String message) {}
             });
@@ -349,14 +352,106 @@ public class ClientNetworkCallbackTest {
             cb.onSubmissionFinalVerdict(null);
             cb.onSystemBroadcast(null);
             cb.onSystemBroadcast("   ");
+            cb.onContestStateUpdated(null);
             cb.onScoreboardUpdated(null);
+            cb.onProblemsUpdated(null);
 
             assertEquals(0, calls.get(), "Null/blank callbacks must not dispatch to UI listener");
             assertNotNull(boardRef.get(), "Null scoreboard broadcast should normalize to empty list");
             assertTrue(boardRef.get().isEmpty());
+            assertNotNull(problemsRef.get(), "Null problems broadcast should normalize to empty list");
+            assertTrue(problemsRef.get().isEmpty());
         } finally {
             UnicastRemoteObject.unexportObject(cb, true);
         }
+    }
+
+    @Test
+    @DisplayName("Stage 2 - Step 9: fetchContestStateAsync returns contest state and disconnects on RemoteException")
+    void testFetchContestStateAsync_SuccessAndDisconnectOnRemoteException() throws Exception {
+        assertNull(controller.fetchContestStateAsync().get(5, TimeUnit.SECONDS),
+                "fetchContestStateAsync should return null when not connected");
+
+        CountDownLatch disconnectLatch = new CountDownLatch(1);
+        AtomicReference<String> disconnectMsg = new AtomicReference<>();
+        controller.setUiListener(new ClientUiListener() {
+            @Override public void onTestProgress(JudgeResultDTO result) {}
+            @Override public void onFinalVerdict(SubmissionDTO submission) {}
+            @Override public void onScoreboardUpdated(List<ScoreboardRowDTO> scoreboard) {}
+            @Override public void onBroadcastMessage(String message) {}
+            @Override public void onConnectionStateChanged(boolean connected, String message) {
+                if (!connected) {
+                    disconnectMsg.set(message);
+                    disconnectLatch.countDown();
+                }
+            }
+        });
+
+        controller.connectToMaster("127.0.0.1", mockPort).get(5, TimeUnit.SECONDS);
+
+        ContestStateDTO state = controller.fetchContestStateAsync().get(5, TimeUnit.SECONDS);
+        assertNotNull(state, "fetchContestStateAsync should return valid ContestStateDTO");
+        assertEquals("PulseOJ Mock Contest", state.getContestTitle());
+        assertEquals("RUNNING", state.getStatus());
+        assertFalse(state.isSubmissionsLocked());
+        assertTrue(state.isSubmissionAllowedAt(state.getServerTimeMs()));
+
+        mockMaster.contestStateError = new RemoteException("Simulated Master failure");
+        ContestStateDTO failedState = controller.fetchContestStateAsync().get(5, TimeUnit.SECONDS);
+        assertNull(failedState, "fetchContestStateAsync should return null on RemoteException");
+        assertFalse(controller.isConnected(), "RemoteException must mark controller disconnected");
+        assertTrue(disconnectLatch.await(3, TimeUnit.SECONDS), "UI listener must receive disconnect notification");
+        assertNotNull(disconnectMsg.get());
+    }
+
+    @Test
+    @DisplayName("Stage 2 - Step 10: Reverse RMI callbacks deliver onProblemsUpdated and onContestStateUpdated")
+    void testBiDirectionalRmiCallback_ProblemsAndContestStateUpdates() throws Exception {
+        CountDownLatch problemsLatch = new CountDownLatch(1);
+        CountDownLatch stateLatch = new CountDownLatch(1);
+        AtomicReference<List<ProblemDTO>> capturedProblems = new AtomicReference<>();
+        AtomicReference<ContestStateDTO> capturedState = new AtomicReference<>();
+
+        controller.setUiListener(new ClientUiListener() {
+            @Override public void onTestProgress(JudgeResultDTO result) {}
+            @Override public void onFinalVerdict(SubmissionDTO submission) {}
+            @Override public void onScoreboardUpdated(List<ScoreboardRowDTO> scoreboard) {}
+            @Override public void onProblemsUpdated(List<ProblemDTO> problems) {
+                capturedProblems.set(problems);
+                problemsLatch.countDown();
+            }
+            @Override public void onContestStateUpdated(ContestStateDTO contestState) {
+                capturedState.set(contestState);
+                stateLatch.countDown();
+            }
+            @Override public void onBroadcastMessage(String message) {}
+            @Override public void onConnectionStateChanged(boolean connected, String message) {}
+        });
+
+        controller.connectToMaster("127.0.0.1", mockPort).get(5, TimeUnit.SECONDS);
+        assertTrue(controller.loginAsync("student01", "pass").get(5, TimeUnit.SECONDS).isSuccess());
+
+        IClientCallbackService registeredStub = mockMaster.registeredCallbacks.get(1);
+        assertNotNull(registeredStub);
+
+        long now = System.currentTimeMillis();
+        ProblemDTO scheduledProb = new ProblemDTO(202, "FAST_ADD", "Fast Add", "Add two numbers",
+                1000, 256, now - 60_000L, now + 600_000L);
+        registeredStub.onProblemsUpdated(List.of(scheduledProb));
+
+        ContestStateDTO updatedState = new ContestStateDTO(
+                "Updated Contest", now, now - 60_000L, now + 600_000L, true, "LOCKED", 600_000L);
+        registeredStub.onContestStateUpdated(updatedState);
+
+        assertTrue(problemsLatch.await(3, TimeUnit.SECONDS), "Client must receive onProblemsUpdated callback");
+        assertEquals(1, capturedProblems.get().size());
+        assertEquals("FAST_ADD", capturedProblems.get().get(0).getCode());
+        assertEquals(now + 600_000L, capturedProblems.get().get(0).getAvailableUntil());
+
+        assertTrue(stateLatch.await(3, TimeUnit.SECONDS), "Client must receive onContestStateUpdated callback");
+        assertEquals("Updated Contest", capturedState.get().getContestTitle());
+        assertTrue(capturedState.get().isSubmissionsLocked());
+        assertEquals("LOCKED", capturedState.get().getStatus());
     }
 
     // =========================================================================
@@ -371,6 +466,16 @@ public class ClientNetworkCallbackTest {
 
         public IClientCallbackService lastCallbackStub;
         public SubmissionDTO lastSubmission;
+        public volatile ContestStateDTO contestState = new ContestStateDTO(
+                "PulseOJ Mock Contest",
+                System.currentTimeMillis(),
+                null,
+                null,
+                false,
+                "RUNNING",
+                3600_000L
+        );
+        public volatile RemoteException contestStateError;
 
         public MockMasterService() throws RemoteException {
             super();
@@ -446,6 +551,14 @@ public class ClientNetworkCallbackTest {
         @Override
         public List<ScoreboardRowDTO> getScoreboard() throws RemoteException {
             return List.of();
+        }
+
+        @Override
+        public ContestStateDTO getContestState() throws RemoteException {
+            if (contestStateError != null) {
+                throw contestStateError;
+            }
+            return contestState;
         }
 
         @Override
