@@ -1,6 +1,8 @@
 package com.vku.pulseoj.backend.client;
 
+import com.vku.pulseoj.common.dto.ContestStateDTO;
 import com.vku.pulseoj.common.dto.JudgeResultDTO;
+import com.vku.pulseoj.common.dto.ProblemDTO;
 import com.vku.pulseoj.common.dto.ScoreboardRowDTO;
 import com.vku.pulseoj.common.dto.SubmissionDTO;
 
@@ -16,6 +18,10 @@ public interface ClientUiListener {
     void onFinalVerdict(SubmissionDTO submission);
 
     void onScoreboardUpdated(List<ScoreboardRowDTO> scoreboard);
+
+    default void onProblemsUpdated(List<ProblemDTO> problems) {}
+
+    default void onContestStateUpdated(ContestStateDTO contestState) {}
 
     void onBroadcastMessage(String message);
 

@@ -1,6 +1,8 @@
 package com.vku.pulseoj.backend.client;
 
+import com.vku.pulseoj.common.dto.ContestStateDTO;
 import com.vku.pulseoj.common.dto.JudgeResultDTO;
+import com.vku.pulseoj.common.dto.ProblemDTO;
 import com.vku.pulseoj.common.dto.ScoreboardRowDTO;
 import com.vku.pulseoj.common.dto.SubmissionDTO;
 import com.vku.pulseoj.common.rmi.IClientCallbackService;
@@ -62,6 +64,29 @@ public class ClientCallbackServiceImpl extends UnicastRemoteObject implements IC
         ClientUiListener listener = this.uiListener;
         if (listener != null) {
             listener.onScoreboardUpdated(safeBoard);
+        }
+    }
+
+    @Override
+    public void onProblemsUpdated(List<ProblemDTO> problems) throws RemoteException {
+        List<ProblemDTO> safeProblems = problems != null ? problems : List.of();
+        logger.info("Received live problem list update ({} problems)", safeProblems.size());
+        ClientUiListener listener = this.uiListener;
+        if (listener != null) {
+            listener.onProblemsUpdated(safeProblems);
+        }
+    }
+
+    @Override
+    public void onContestStateUpdated(ContestStateDTO contestState) throws RemoteException {
+        if (contestState == null) {
+            return;
+        }
+        logger.info("Received live contest state update: status={}, locked={}",
+                contestState.getStatus(), contestState.isSubmissionsLocked());
+        ClientUiListener listener = this.uiListener;
+        if (listener != null) {
+            listener.onContestStateUpdated(contestState);
         }
     }
 
