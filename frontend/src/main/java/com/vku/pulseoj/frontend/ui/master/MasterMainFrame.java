@@ -71,6 +71,8 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
     private final JButton btnSyncClients = new JButton("↻ Đồng Bộ Đề Xuống Client");
     private final Timer contestTimer;
     private volatile ContestStateDTO currentContestState;
+    private volatile String lastContestStatus;
+    private final AtomicBoolean autoBroadcastInFlight = new AtomicBoolean(false);
 
     public MasterMainFrame(MasterBackendController controller) {
         super("PulseOJ - Master Server & Distributed Cluster Controller");
@@ -215,8 +217,8 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
 
         // Initialize Contest Timer state & 1s Swing Timer
         this.currentContestState = controller.getContestState();
-        refreshContestTimerDisplay();
-        this.contestTimer = new Timer(1000, e -> refreshContestTimerDisplay());
+        refreshContestTimerDisplay(false);
+        this.contestTimer = new Timer(1000, e -> refreshContestTimerDisplay(true));
         this.contestTimer.setRepeats(true);
         this.contestTimer.start();
 
@@ -372,8 +374,19 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
     }
 
     private void refreshContestTimerDisplay() {
+        refreshContestTimerDisplay(false);
+    }
+
+    private void refreshContestTimerDisplay(boolean allowAutoBroadcast) {
         ContestStateDTO state = this.currentContestState;
         long now = System.currentTimeMillis();
+        String effectiveStatus = resolveEffectiveStatus(state, now);
+        String previousStatus = this.lastContestStatus;
+        this.lastContestStatus = effectiveStatus;
+
+        if (allowAutoBroadcast && isAutoBroadcastTransition(previousStatus, effectiveStatus)) {
+            triggerAutoBroadcastOnTransition(previousStatus, effectiveStatus);
+        }
 
         if (state == null) {
             lblContestTitleInfo.setText("");
@@ -458,6 +471,57 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
                     new Color(191, 219, 254)
             );
         }
+    }
+
+    private static String resolveEffectiveStatus(ContestStateDTO state, long now) {
+        if (state == null) {
+            return "RUNNING";
+        }
+        if (state.isSubmissionsLocked()) {
+            return "ENDED";
+        }
+        Long startMs = state.getContestStartTimeMs();
+        if (startMs != null && now < startMs) {
+            return "NOT_STARTED";
+        }
+        Long endMs = state.getContestEndTimeMs();
+        if (endMs != null) {
+            return (now >= endMs) ? "ENDED" : "RUNNING";
+        }
+        return "ENDED".equals(state.getStatus()) ? "ENDED" : "RUNNING";
+    }
+
+    private static boolean isAutoBroadcastTransition(String previousStatus, String effectiveStatus) {
+        if ("NOT_STARTED".equals(previousStatus)) {
+            return "RUNNING".equals(effectiveStatus) || "ENDED".equals(effectiveStatus);
+        }
+        return "RUNNING".equals(previousStatus) && "ENDED".equals(effectiveStatus);
+    }
+
+    private void triggerAutoBroadcastOnTransition(String previousStatus, String effectiveStatus) {
+        if (shuttingDown.get() || !autoBroadcastInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        CompletableFuture.runAsync(() -> {
+            try {
+                int delivered = controller.broadcastProblemsAndContestState();
+                ContestStateDTO freshState = controller.getContestState();
+                SwingUtilities.invokeLater(() -> {
+                    this.currentContestState = freshState;
+                    refreshContestTimerDisplay(false);
+                    String statusNote = "RUNNING".equals(effectiveStatus)
+                            ? "Kỳ thi đã đến giờ mở đề — tự động đồng bộ tới " + delivered + " thí sinh."
+                            : "Kỳ thi đã hết giờ — tự động khóa nộp và đồng bộ tới " + delivered + " thí sinh.";
+                    lblRecentEvent.setText(statusNote);
+                    queuePanel.appendDispatcherLog(statusNote, "ENDED".equals(effectiveStatus));
+                });
+            } catch (Exception ex) {
+                logger.warn("Auto-broadcast on contest transition {} -> {} failed: {}",
+                        previousStatus, effectiveStatus, ex.getMessage());
+            } finally {
+                autoBroadcastInFlight.set(false);
+            }
+        });
     }
 
     private static String formatDuration(long millis) {

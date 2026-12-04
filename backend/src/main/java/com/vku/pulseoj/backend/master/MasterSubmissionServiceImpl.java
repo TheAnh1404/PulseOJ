@@ -122,10 +122,11 @@ public class MasterSubmissionServiceImpl extends UnicastRemoteObject implements 
         }
         long now = System.currentTimeMillis();
         synchronized (contestStateLock) {
-            long base = (this.contestEndTime != null && this.contestEndTime > now)
-                    ? this.contestEndTime
-                    : now;
-            this.contestEndTime = base + extraMinutes * 60_000L;
+            if (this.contestEndTime != null) {
+                this.contestEndTime = Math.max(this.contestEndTime, now) + extraMinutes * 60_000L;
+            } else if (this.scheduledStartTime == null || now >= this.scheduledStartTime) {
+                this.contestEndTime = now + extraMinutes * 60_000L;
+            }
             this.submissionsLocked = false;
             return buildContestStateSnapshot(now);
         }
