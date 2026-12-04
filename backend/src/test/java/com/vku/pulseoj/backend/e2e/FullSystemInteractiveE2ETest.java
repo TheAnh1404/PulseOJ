@@ -7,6 +7,7 @@ import com.vku.pulseoj.backend.discovery.UdpDiscoveryClient;
 import com.vku.pulseoj.backend.master.MasterBackendController;
 import com.vku.pulseoj.backend.master.MasterUiListener;
 import com.vku.pulseoj.backend.worker.WorkerBackendController;
+import com.vku.pulseoj.common.dto.ContestStateDTO;
 import com.vku.pulseoj.common.dto.ContestantDTO;
 import com.vku.pulseoj.common.dto.JudgeResultDTO;
 import com.vku.pulseoj.common.dto.LoginResponseDTO;
@@ -28,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -276,5 +278,178 @@ public class FullSystemInteractiveE2ETest {
             Thread.sleep(250);
         }
         assertTrue(allAc, "All 10 stress-test submissions must be judged AC by the worker cluster");
+    }
+
+    @Test
+    @DisplayName("4. TV1 + TV3 + TV4: Timed Contest Window (NOT_STARTED -> RUNNING -> ENDED) & Real-Time Problem Push")
+    void testTimedContestAndRealTimeProblemPushWorkflow() throws Exception {
+        String tag = String.valueOf(System.currentTimeMillis() % 100000);
+        String username = "e2e_timed_" + tag;
+        String probCode = "E2E_TIMED_" + tag;
+
+        ContestantDTO contestant = master.createContestant(username, "secret123", "E2E Timed Contestant");
+        assertNotNull(contestant.getId());
+
+        // 1. Master places contest into NOT_STARTED window
+        long now = System.currentTimeMillis();
+        ContestStateDTO notStartedState = master.setContestWindow("E2E Timed Contest", now + 60_000L, now + 120_000L, false);
+        assertEquals("NOT_STARTED", notStartedState.getStatus());
+
+        WorkerBackendController worker = new WorkerBackendController("Worker-E2E-Timed");
+        worker.setDemoSlowMode(false);
+        activeWorkers.add(worker);
+        assertTrue(worker.connectToMaster("127.0.0.1", rmiPort));
+
+        ClientBackendController client = new ClientBackendController();
+        activeClients.add(client);
+
+        CountDownLatch runningStateLatch = new CountDownLatch(1);
+        AtomicReference<ContestStateDTO> runningStateRef = new AtomicReference<>();
+        CountDownLatch pushedProblemLatch = new CountDownLatch(1);
+        AtomicReference<ProblemDTO> pushedProblemRef = new AtomicReference<>();
+        List<JudgeResultDTO> testUpdates = new CopyOnWriteArrayList<>();
+        CountDownLatch acLatch = new CountDownLatch(1);
+        AtomicReference<SubmissionDTO> acVerdictRef = new AtomicReference<>();
+        CountDownLatch scoreboardUpdatedLatch = new CountDownLatch(1);
+        AtomicReference<List<ScoreboardRowDTO>> scoreboardRef = new AtomicReference<>();
+        CountDownLatch endedStateLatch = new CountDownLatch(1);
+        AtomicReference<ContestStateDTO> endedStateRef = new AtomicReference<>();
+
+        client.setUiListener(new ClientUiListener() {
+            @Override
+            public void onTestProgress(JudgeResultDTO result) {
+                if (result != null) {
+                    testUpdates.add(result);
+                }
+            }
+
+            @Override
+            public void onFinalVerdict(SubmissionDTO submission) {
+                if (submission != null
+                        && submission.getVerdict() == Verdict.AC
+                        && probCode.equals(submission.getProblemCode())) {
+                    acVerdictRef.set(submission);
+                    acLatch.countDown();
+                }
+            }
+
+            @Override
+            public void onScoreboardUpdated(List<ScoreboardRowDTO> scoreboard) {
+                if (scoreboard != null && scoreboard.stream()
+                        .anyMatch(row -> username.equals(row.getUsername()) && row.getSolvedCount() >= 1)) {
+                    scoreboardRef.set(scoreboard);
+                    scoreboardUpdatedLatch.countDown();
+                }
+            }
+
+            @Override
+            public void onProblemsUpdated(List<ProblemDTO> problems) {
+                if (problems == null) {
+                    return;
+                }
+                problems.stream()
+                        .filter(p -> probCode.equals(p.getCode()) && p.getTestCases() != null && !p.getTestCases().isEmpty())
+                        .findFirst()
+                        .ifPresent(found -> {
+                            pushedProblemRef.set(found);
+                            pushedProblemLatch.countDown();
+                        });
+            }
+
+            @Override
+            public void onContestStateUpdated(ContestStateDTO contestState) {
+                if (contestState == null) {
+                    return;
+                }
+                if ("RUNNING".equals(contestState.getStatus())) {
+                    runningStateRef.set(contestState);
+                    runningStateLatch.countDown();
+                } else if ("ENDED".equals(contestState.getStatus())) {
+                    endedStateRef.set(contestState);
+                    endedStateLatch.countDown();
+                }
+            }
+
+            @Override
+            public void onBroadcastMessage(String message) {}
+
+            @Override
+            public void onConnectionStateChanged(boolean connected, String message) {}
+        });
+
+        assertTrue(client.connectToMaster("127.0.0.1", rmiPort).get(5, TimeUnit.SECONDS));
+        LoginResponseDTO loginResp = client.loginAsync(username, "secret123").get(5, TimeUnit.SECONDS);
+        assertTrue(loginResp.isSuccess(), "Contestant should log in while contest is NOT_STARTED");
+        assertTrue(client.isCallbackRegistered(), "Reverse RMI callback must register automatically on login");
+
+        List<ProblemDTO> initialProblems = client.fetchProblemsAsync().get(5, TimeUnit.SECONDS);
+        assertEquals(0, initialProblems.size(), "Client must receive 0 problems while contest is NOT_STARTED");
+
+        ContestStateDTO fetchedState = client.fetchContestStateAsync().get(5, TimeUnit.SECONDS);
+        assertNotNull(fetchedState);
+        assertEquals("NOT_STARTED", fetchedState.getStatus());
+        assertEquals("E2E Timed Contest", fetchedState.getContestTitle());
+        assertFalse(fetchedState.isSubmissionAllowedAt(fetchedState.getServerTimeMs()));
+
+        String acCode = "import java.util.*; public class Main { public static void main(String[] a) { " +
+                "Scanner sc = new Scanner(System.in); System.out.println(sc.nextLong() + sc.nextLong()); } }";
+        ProblemDTO hiddenExistingProblem = master.getAllProblems().get(0);
+        ExecutionException notStartedRejection = assertThrows(ExecutionException.class,
+                () -> client.submitSolutionAsync(hiddenExistingProblem, Language.JAVA, acCode).get(5, TimeUnit.SECONDS),
+                "Submitting while contest is NOT_STARTED must be rejected");
+        assertTrue(notStartedRejection.getMessage().contains("Chưa đến giờ mở đề"),
+                "Rejection reason must indicate contest has not started");
+
+        // 2. Master opens the contest and publishes a new problem + sample/hidden test cases
+        ContestStateDTO runningState = master.startContestForMinutes(30, "E2E Timed Contest");
+        assertEquals("RUNNING", runningState.getStatus());
+
+        ProblemDTO createdProb = master.saveProblem(new ProblemDTO(
+                null, probCode, "E2E Timed Addition", "Read a and b, print a+b", 1000, 256));
+        assertNotNull(createdProb.getId());
+        master.addTestCase(new TestCaseDTO(null, createdProb.getId(), 1, "3 4", "7", true));
+        master.addTestCase(new TestCaseDTO(null, createdProb.getId(), 2, "10 25", "35", false));
+
+        // Client receives RUNNING state & newly pushed problem automatically via Reverse RMI Callback
+        assertTrue(runningStateLatch.await(10, TimeUnit.SECONDS),
+                "Client must receive onContestStateUpdated(RUNNING) via Reverse RMI callback");
+        assertNotNull(runningStateRef.get());
+        assertEquals("RUNNING", runningStateRef.get().getStatus());
+        assertTrue(runningStateRef.get().getRemainingMs() > 0);
+
+        assertTrue(pushedProblemLatch.await(10, TimeUnit.SECONDS),
+                "Client must receive new problem via onProblemsUpdated without calling fetchProblemsAsync()");
+        ProblemDTO pushedProb = pushedProblemRef.get();
+        assertNotNull(pushedProb);
+        assertEquals(createdProb.getId(), pushedProb.getId());
+        assertEquals(1, pushedProb.getTestCases().size(), "Pushed problem must include only sample test cases");
+
+        // Client submits valid solution -> Worker judges AC -> Client receives progress, verdict, and scoreboard
+        SubmissionDTO queued = client.submitSolutionAsync(pushedProb, Language.JAVA, acCode).get(5, TimeUnit.SECONDS);
+        assertNotNull(queued.getId());
+        assertTrue(acLatch.await(15, TimeUnit.SECONDS), "Valid solution must be judged to AC");
+        assertEquals(Verdict.AC, acVerdictRef.get().getVerdict());
+        assertTrue(testUpdates.size() >= 2, "Client must receive onTestProgress callbacks across sample and hidden tests");
+        assertTrue(scoreboardUpdatedLatch.await(10, TimeUnit.SECONDS),
+                "Client must receive onScoreboardUpdated callback after AC");
+        assertTrue(scoreboardRef.get().stream()
+                .anyMatch(row -> username.equals(row.getUsername()) && row.getSolvedCount() >= 1));
+
+        // 3. Master closes the contest -> Client receives ENDED state & subsequent submission is rejected
+        ContestStateDTO endedState = master.endContestNow();
+        assertEquals("ENDED", endedState.getStatus());
+
+        assertTrue(endedStateLatch.await(10, TimeUnit.SECONDS),
+                "Client must receive onContestStateUpdated(ENDED) via Reverse RMI callback");
+        assertNotNull(endedStateRef.get());
+        assertEquals("ENDED", endedStateRef.get().getStatus());
+        assertTrue(endedStateRef.get().isSubmissionsLocked());
+
+        ExecutionException endedRejection = assertThrows(ExecutionException.class,
+                () -> client.submitSolutionAsync(pushedProb, Language.JAVA, acCode).get(5, TimeUnit.SECONDS),
+                "Submitting after contest ENDED must be rejected");
+        assertTrue(endedRejection.getMessage().contains("khóa nộp bài")
+                        || endedRejection.getMessage().contains("hết thời gian"),
+                "Rejection reason must indicate contest has ended or locked");
     }
 }
