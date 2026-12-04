@@ -1,5 +1,6 @@
 package com.vku.pulseoj.common.rmi;
 
+import com.vku.pulseoj.common.dto.ContestStateDTO;
 import com.vku.pulseoj.common.dto.LoginRequestDTO;
 import com.vku.pulseoj.common.dto.LoginResponseDTO;
 import com.vku.pulseoj.common.dto.ProblemDTO;
@@ -64,6 +65,11 @@ public interface IMasterSubmissionService extends Remote {
      * Retrieves the current live ACM-ICPC Scoreboard.
      */
     List<ScoreboardRowDTO> getScoreboard() throws RemoteException;
+
+    /**
+     * Retrieves the current contest window state, server clock, and submission lock status.
+     */
+    ContestStateDTO getContestState() throws RemoteException;
 
     /**
      * Lightweight health check / keep-alive ping.

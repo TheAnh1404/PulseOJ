@@ -17,6 +17,8 @@ public class ProblemDTO implements Serializable {
     private int timeLimitMs;
     private int memoryLimitMb;
     private List<TestCaseDTO> testCases = new ArrayList<>();
+    private Long availableFrom;
+    private Long availableUntil;
 
     public ProblemDTO() {}
 
@@ -27,6 +29,13 @@ public class ProblemDTO implements Serializable {
         this.description = description;
         this.timeLimitMs = timeLimitMs;
         this.memoryLimitMb = memoryLimitMb;
+    }
+
+    public ProblemDTO(Integer id, String code, String title, String description, int timeLimitMs, int memoryLimitMb,
+                      Long availableFrom, Long availableUntil) {
+        this(id, code, title, description, timeLimitMs, memoryLimitMb);
+        this.availableFrom = availableFrom;
+        this.availableUntil = availableUntil;
     }
 
     public Integer getId() {
@@ -83,6 +92,43 @@ public class ProblemDTO implements Serializable {
 
     public void setTestCases(List<TestCaseDTO> testCases) {
         this.testCases = (testCases != null) ? testCases : new ArrayList<>();
+    }
+
+    public Long getAvailableFrom() {
+        return availableFrom;
+    }
+
+    public void setAvailableFrom(Long availableFrom) {
+        this.availableFrom = availableFrom;
+    }
+
+    public Long getAvailableUntil() {
+        return availableUntil;
+    }
+
+    public void setAvailableUntil(Long availableUntil) {
+        this.availableUntil = availableUntil;
+    }
+
+    /**
+     * Returns whether this problem is open for viewing/submission at the given epoch timestamp (ms).
+     */
+    public boolean isAvailableAt(long nowMs) {
+        return "OPEN".equals(getScheduleStatus(nowMs));
+    }
+
+    /**
+     * Returns the problem schedule status at the given epoch timestamp (ms):
+     * "UPCOMING", "OPEN", or "CLOSED".
+     */
+    public String getScheduleStatus(long nowMs) {
+        if (availableFrom != null && nowMs < availableFrom) {
+            return "UPCOMING";
+        }
+        if (availableUntil != null && nowMs >= availableUntil) {
+            return "CLOSED";
+        }
+        return "OPEN";
     }
 
     @Override

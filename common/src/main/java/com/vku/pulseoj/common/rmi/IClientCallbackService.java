@@ -1,6 +1,8 @@
 package com.vku.pulseoj.common.rmi;
 
+import com.vku.pulseoj.common.dto.ContestStateDTO;
 import com.vku.pulseoj.common.dto.JudgeResultDTO;
+import com.vku.pulseoj.common.dto.ProblemDTO;
 import com.vku.pulseoj.common.dto.ScoreboardRowDTO;
 import com.vku.pulseoj.common.dto.SubmissionDTO;
 
@@ -28,6 +30,16 @@ public interface IClientCallbackService extends Remote {
      * Broadcasts updated ACM-ICPC Scoreboard whenever a submission verdict alters the standings.
      */
     void onScoreboardUpdated(List<ScoreboardRowDTO> scoreboard) throws RemoteException;
+
+    /**
+     * Broadcasts updated problem list / schedules to connected contestants.
+     */
+    void onProblemsUpdated(List<ProblemDTO> problems) throws RemoteException;
+
+    /**
+     * Broadcasts updated contest state (start/end window, lock status, remaining time) to connected contestants.
+     */
+    void onContestStateUpdated(ContestStateDTO contestState) throws RemoteException;
 
     /**
      * Broadcasts teacher/system messages or contest announcements to contestants.

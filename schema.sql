@@ -26,8 +26,13 @@ CREATE TABLE IF NOT EXISTS problems (
     description TEXT NOT NULL,
     time_limit_ms INT NOT NULL DEFAULT 1000,
     memory_limit_mb INT NOT NULL DEFAULT 256,
+    available_from TIMESTAMP WITH TIME ZONE,
+    available_until TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
+
+ALTER TABLE problems ADD COLUMN IF NOT EXISTS available_from TIMESTAMP WITH TIME ZONE;
+ALTER TABLE problems ADD COLUMN IF NOT EXISTS available_until TIMESTAMP WITH TIME ZONE;
 
 -- 3. Test Cases Table (Hidden & Sample Test Cases)
 CREATE TABLE IF NOT EXISTS test_cases (
@@ -98,6 +103,26 @@ INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_
 SELECT p.id, 3, '1000000 2000000', '3000000', FALSE FROM problems p WHERE p.code = 'TWO_SUM'
 ON CONFLICT (problem_id, test_order) DO NOTHING;
 
+INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_sample)
+SELECT p.id, 4, '0 0', '0', FALSE FROM problems p WHERE p.code = 'TWO_SUM'
+ON CONFLICT (problem_id, test_order) DO NOTHING;
+
+INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_sample)
+SELECT p.id, 5, '-1000000000 1000000000', '0', FALSE FROM problems p WHERE p.code = 'TWO_SUM'
+ON CONFLICT (problem_id, test_order) DO NOTHING;
+
+INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_sample)
+SELECT p.id, 6, '-50 -75', '-125', FALSE FROM problems p WHERE p.code = 'TWO_SUM'
+ON CONFLICT (problem_id, test_order) DO NOTHING;
+
+INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_sample)
+SELECT p.id, 7, '123456789 987654321', '1111111110', FALSE FROM problems p WHERE p.code = 'TWO_SUM'
+ON CONFLICT (problem_id, test_order) DO NOTHING;
+
+INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_sample)
+SELECT p.id, 8, '1000000000 1000000000', '2000000000', FALSE FROM problems p WHERE p.code = 'TWO_SUM'
+ON CONFLICT (problem_id, test_order) DO NOTHING;
+
 -- Problem 2: FACTORIAL
 INSERT INTO problems (code, title, description, time_limit_ms, memory_limit_mb)
 VALUES (
@@ -114,4 +139,28 @@ ON CONFLICT (problem_id, test_order) DO NOTHING;
 
 INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_sample)
 SELECT p.id, 2, '0', '1', FALSE FROM problems p WHERE p.code = 'FACTORIAL'
+ON CONFLICT (problem_id, test_order) DO NOTHING;
+
+INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_sample)
+SELECT p.id, 3, '1', '1', FALSE FROM problems p WHERE p.code = 'FACTORIAL'
+ON CONFLICT (problem_id, test_order) DO NOTHING;
+
+INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_sample)
+SELECT p.id, 4, '3', '6', FALSE FROM problems p WHERE p.code = 'FACTORIAL'
+ON CONFLICT (problem_id, test_order) DO NOTHING;
+
+INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_sample)
+SELECT p.id, 5, '6', '720', FALSE FROM problems p WHERE p.code = 'FACTORIAL'
+ON CONFLICT (problem_id, test_order) DO NOTHING;
+
+INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_sample)
+SELECT p.id, 6, '8', '40320', FALSE FROM problems p WHERE p.code = 'FACTORIAL'
+ON CONFLICT (problem_id, test_order) DO NOTHING;
+
+INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_sample)
+SELECT p.id, 7, '10', '3628800', FALSE FROM problems p WHERE p.code = 'FACTORIAL'
+ON CONFLICT (problem_id, test_order) DO NOTHING;
+
+INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_sample)
+SELECT p.id, 8, '12', '479001600', FALSE FROM problems p WHERE p.code = 'FACTORIAL'
 ON CONFLICT (problem_id, test_order) DO NOTHING;
