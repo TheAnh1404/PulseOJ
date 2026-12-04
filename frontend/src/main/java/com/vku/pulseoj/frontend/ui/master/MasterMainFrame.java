@@ -2,6 +2,7 @@ package com.vku.pulseoj.frontend.ui.master;
 
 import com.vku.pulseoj.backend.master.MasterBackendController;
 import com.vku.pulseoj.backend.master.MasterUiListener;
+import com.vku.pulseoj.common.dto.ContestStateDTO;
 import com.vku.pulseoj.common.dto.ContestantDTO;
 import com.vku.pulseoj.common.dto.JudgeResultDTO;
 import com.vku.pulseoj.common.dto.SubmissionDTO;
@@ -11,21 +12,35 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.swing.BorderFactory;
+import javax.swing.ButtonGroup;
 import javax.swing.JButton;
+import javax.swing.JCheckBox;
+import javax.swing.JDialog;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
+import javax.swing.JRadioButton;
 import javax.swing.JTabbedPane;
+import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.Font;
+import java.awt.Insets;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * [TV1 & TV4] Master Server Main Application Window (Teacher's Control Console).
@@ -33,6 +48,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class MasterMainFrame extends JFrame implements MasterUiListener {
 
     private static final Logger logger = LoggerFactory.getLogger(MasterMainFrame.class);
+    private static final DateTimeFormatter CONTEST_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
     private final MasterBackendController controller;
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
@@ -46,6 +62,15 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
     private final JLabel lblServerStatus = new JLabel("Status: Initializing...");
     private final JLabel lblDbStatus = new JLabel("DB: Checking...");
     private final JLabel lblRecentEvent = new JLabel("System Ready.");
+
+    private final JLabel lblContestTimer = new JLabel("⏱ Kỳ thi: Mở tự do");
+    private final JLabel lblContestTitleInfo = new JLabel("");
+    private final JButton btnContestSettings = new JButton("⏱ Cài Đặt Giờ Thi");
+    private final JButton btnExtend15Min = new JButton("+15 Phút");
+    private final JButton btnEndContest = new JButton("■ Kết Thúc Ngay");
+    private final JButton btnSyncClients = new JButton("↻ Đồng Bộ Đề Xuống Client");
+    private final Timer contestTimer;
+    private volatile ContestStateDTO currentContestState;
 
     public MasterMainFrame(MasterBackendController controller) {
         super("PulseOJ - Master Server & Distributed Cluster Controller");
@@ -129,8 +154,47 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
         chipsPanel.add(lblDbStatus);
         headerBanner.add(chipsPanel, "align right");
 
+        // Contest Time Control Strip (bright FlatLightLaf style, fits cleanly at >= 950px)
+        JPanel contestControlStrip = new JPanel(new MigLayout("insets 8 18 8 18, fillx, gap 8", "[grow,fill][]", "[]"));
+        contestControlStrip.setBackground(new Color(248, 250, 252));
+        contestControlStrip.setBorder(BorderFactory.createMatteBorder(0, 0, 1, 0, new Color(226, 232, 240)));
+
+        JPanel contestInfoPanel = new JPanel(new MigLayout("insets 0, gap 10, fillx", "[][grow,min:0]", "[]"));
+        contestInfoPanel.setOpaque(false);
+        lblContestTimer.setOpaque(true);
+        lblContestTimer.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        lblContestTitleInfo.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        lblContestTitleInfo.setForeground(new Color(71, 85, 105));
+        contestInfoPanel.add(lblContestTimer);
+        contestInfoPanel.add(lblContestTitleInfo, "minwidth 0, growx");
+
+        JPanel contestActionsPanel = new JPanel(new MigLayout("insets 0, gap 6", "[][][][]", "[]"));
+        contestActionsPanel.setOpaque(false);
+
+        styleControlButton(btnContestSettings, new Color(79, 70, 229), Color.WHITE);
+        styleControlButton(btnExtend15Min, new Color(5, 150, 105), Color.WHITE);
+        styleControlButton(btnEndContest, new Color(220, 38, 38), Color.WHITE);
+        styleControlButton(btnSyncClients, new Color(241, 245, 249), new Color(15, 23, 42));
+
+        btnContestSettings.addActionListener(e -> openContestSettingsDialog());
+        btnExtend15Min.addActionListener(e -> extendContestAction());
+        btnEndContest.addActionListener(e -> endContestAction());
+        btnSyncClients.addActionListener(e -> syncProblemsToClientsAction());
+
+        contestActionsPanel.add(btnContestSettings);
+        contestActionsPanel.add(btnExtend15Min);
+        contestActionsPanel.add(btnEndContest);
+        contestActionsPanel.add(btnSyncClients);
+
+        contestControlStrip.add(contestInfoPanel, "growx, minwidth 0");
+        contestControlStrip.add(contestActionsPanel, "align right");
+
+        JPanel topContainer = new JPanel(new BorderLayout());
+        topContainer.add(headerBanner, BorderLayout.NORTH);
+        topContainer.add(contestControlStrip, BorderLayout.SOUTH);
+
         setLayout(new BorderLayout());
-        add(headerBanner, BorderLayout.NORTH);
+        add(topContainer, BorderLayout.NORTH);
         add(tabbedPane, BorderLayout.CENTER);
 
         // Status Bar (South)
@@ -148,6 +212,13 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
         statusBar.add(lblRecentEvent, "align left");
 
         add(statusBar, BorderLayout.SOUTH);
+
+        // Initialize Contest Timer state & 1s Swing Timer
+        this.currentContestState = controller.getContestState();
+        refreshContestTimerDisplay();
+        this.contestTimer = new Timer(1000, e -> refreshContestTimerDisplay());
+        this.contestTimer.setRepeats(true);
+        this.contestTimer.start();
 
         // Start Master Server Backend in background
         startMasterBackend();
@@ -264,6 +335,9 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
         if (!shuttingDown.compareAndSet(false, true)) {
             return;
         }
+        if (contestTimer != null) {
+            contestTimer.stop();
+        }
         lblRecentEvent.setText("Đang dừng Master Server...");
         lblServerStatus.setText("Status: Stopping...");
         CompletableFuture.runAsync(() -> {
@@ -280,9 +354,421 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
         });
     }
 
+    private static void styleControlButton(JButton button, Color bg, Color fg) {
+        button.setBackground(bg);
+        button.setForeground(fg);
+        button.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        button.setMargin(new Insets(5, 10, 5, 10));
+    }
+
+    private void applyTimerChipStyle(String text, Color bg, Color fg, Color borderColor) {
+        lblContestTimer.setText(text);
+        lblContestTimer.setBackground(bg);
+        lblContestTimer.setForeground(fg);
+        lblContestTimer.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(borderColor, 1),
+                BorderFactory.createEmptyBorder(5, 10, 5, 10)
+        ));
+    }
+
+    private void refreshContestTimerDisplay() {
+        ContestStateDTO state = this.currentContestState;
+        long now = System.currentTimeMillis();
+
+        if (state == null) {
+            lblContestTitleInfo.setText("");
+            applyTimerChipStyle(
+                    "⏱ Kỳ thi: Mở tự do",
+                    new Color(239, 246, 255),
+                    new Color(29, 78, 216),
+                    new Color(191, 219, 254)
+            );
+            return;
+        }
+
+        String title = state.getContestTitle();
+        String safeTitle = (title != null && !title.isBlank()) ? title.trim() : "";
+        lblContestTitleInfo.setText(safeTitle);
+        lblContestTitleInfo.setToolTipText(safeTitle.isEmpty() ? null : safeTitle);
+
+        if (state.isSubmissionsLocked()) {
+            applyTimerChipStyle(
+                    "■ ĐÃ KẾT THÚC (Khóa nộp)",
+                    new Color(254, 242, 242),
+                    new Color(220, 38, 38),
+                    new Color(254, 202, 202)
+            );
+            return;
+        }
+
+        Long startMs = state.getContestStartTimeMs();
+        Long endMs = state.getContestEndTimeMs();
+
+        if (startMs != null && now < startMs) {
+            long untilStart = startMs - now;
+            applyTimerChipStyle(
+                    "⏳ Sắp mở: " + formatDuration(untilStart),
+                    new Color(254, 243, 199),
+                    new Color(180, 83, 9),
+                    new Color(253, 230, 138)
+            );
+        } else if (endMs != null) {
+            long remaining = endMs - now;
+            if (remaining <= 0L) {
+                applyTimerChipStyle(
+                        "■ ĐÃ KẾT THÚC (Khóa nộp)",
+                        new Color(254, 242, 242),
+                        new Color(220, 38, 38),
+                        new Color(254, 202, 202)
+                );
+            } else if (remaining <= 60_000L) {
+                applyTimerChipStyle(
+                        "⏱ Đang thi — Còn lại: " + formatDuration(remaining),
+                        new Color(254, 242, 242),
+                        new Color(220, 38, 38),
+                        new Color(254, 202, 202)
+                );
+            } else if (remaining <= 300_000L) {
+                applyTimerChipStyle(
+                        "⏱ Đang thi — Còn lại: " + formatDuration(remaining),
+                        new Color(254, 243, 199),
+                        new Color(180, 83, 9),
+                        new Color(253, 230, 138)
+                );
+            } else {
+                applyTimerChipStyle(
+                        "⏱ Đang thi — Còn lại: " + formatDuration(remaining),
+                        new Color(236, 253, 245),
+                        new Color(5, 150, 105),
+                        new Color(167, 243, 208)
+                );
+            }
+        } else if ("ENDED".equals(state.getStatus())) {
+            applyTimerChipStyle(
+                    "■ ĐÃ KẾT THÚC (Khóa nộp)",
+                    new Color(254, 242, 242),
+                    new Color(220, 38, 38),
+                    new Color(254, 202, 202)
+            );
+        } else {
+            applyTimerChipStyle(
+                    "⏱ Kỳ thi: Mở tự do",
+                    new Color(239, 246, 255),
+                    new Color(29, 78, 216),
+                    new Color(191, 219, 254)
+            );
+        }
+    }
+
+    private static String formatDuration(long millis) {
+        if (millis <= 0L) {
+            return "00:00:00";
+        }
+        long totalSeconds = (millis + 999L) / 1000L;
+        long hours = totalSeconds / 3600L;
+        long minutes = (totalSeconds % 3600L) / 60L;
+        long seconds = totalSeconds % 60L;
+        return String.format("%02d:%02d:%02d", hours, minutes, seconds);
+    }
+
+    private static String formatContestDateTime(long epochMs) {
+        return LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMs), ZoneId.systemDefault())
+                .format(CONTEST_TIME_FORMAT);
+    }
+
+    private static long parseContestDateTime(String input, String fieldLabel) {
+        String trimmed = (input != null) ? input.trim() : "";
+        if (trimmed.isEmpty()) {
+            throw new IllegalArgumentException("Vui lòng nhập " + fieldLabel + " theo định dạng yyyy-MM-dd HH:mm.");
+        }
+        try {
+            return LocalDateTime.parse(trimmed, CONTEST_TIME_FORMAT)
+                    .atZone(ZoneId.systemDefault())
+                    .toInstant()
+                    .toEpochMilli();
+        } catch (DateTimeParseException ex) {
+            throw new IllegalArgumentException(fieldLabel + " không hợp lệ. Định dạng đúng: yyyy-MM-dd HH:mm (ví dụ: 2026-12-04 09:30).");
+        }
+    }
+
+    private void openContestSettingsDialog() {
+        ContestStateDTO snapshot = this.currentContestState != null ? this.currentContestState : controller.getContestState();
+        long now = System.currentTimeMillis();
+
+        JDialog dialog = new JDialog(this, "Cài Đặt Giờ Thi & Khóa Nộp Bài", JDialog.ModalityType.APPLICATION_MODAL);
+        dialog.setLayout(new MigLayout("insets 16, gap 10", "[right][grow,fill]", "[]"));
+
+        String initialTitle = (snapshot != null && snapshot.getContestTitle() != null && !snapshot.getContestTitle().isBlank())
+                ? snapshot.getContestTitle()
+                : "Kỳ Thi Lập Trình PulseOJ";
+        JTextField txtTitle = new JTextField(initialTitle, 28);
+
+        boolean scheduledInFuture = snapshot != null
+                && "NOT_STARTED".equals(snapshot.getStatus())
+                && snapshot.getContestStartTimeMs() != null;
+        JRadioButton rbStartNow = new JRadioButton("Bắt đầu ngay", !scheduledInFuture);
+        JRadioButton rbStartScheduled = new JRadioButton("Hẹn giờ (yyyy-MM-dd HH:mm):", scheduledInFuture);
+        ButtonGroup startGroup = new ButtonGroup();
+        startGroup.add(rbStartNow);
+        startGroup.add(rbStartScheduled);
+
+        String defaultStartStr = scheduledInFuture
+                ? formatContestDateTime(snapshot.getContestStartTimeMs())
+                : formatContestDateTime(now + 5L * 60_000L);
+        JTextField txtStartTime = new JTextField(defaultStartStr, 18);
+        txtStartTime.setEnabled(scheduledInFuture);
+
+        boolean hasEndTime = snapshot != null && snapshot.getContestEndTimeMs() != null;
+        JRadioButton rbDuration = new JRadioButton("Thời lượng (phút):", !hasEndTime);
+        JRadioButton rbEndExact = new JRadioButton("Giờ kết thúc (yyyy-MM-dd HH:mm):", hasEndTime);
+        JRadioButton rbUnlimited = new JRadioButton("Không giới hạn", false);
+        if (snapshot != null && snapshot.getContestEndTimeMs() == null) {
+            rbDuration.setSelected(false);
+            rbUnlimited.setSelected(true);
+        }
+        ButtonGroup endGroup = new ButtonGroup();
+        endGroup.add(rbDuration);
+        endGroup.add(rbEndExact);
+        endGroup.add(rbUnlimited);
+
+        JTextField txtDurationMinutes = new JTextField("90", 10);
+        String defaultEndStr = hasEndTime
+                ? formatContestDateTime(snapshot.getContestEndTimeMs())
+                : formatContestDateTime(now + 90L * 60_000L);
+        JTextField txtEndTime = new JTextField(defaultEndStr, 18);
+
+        txtDurationMinutes.setEnabled(rbDuration.isSelected());
+        txtEndTime.setEnabled(rbEndExact.isSelected());
+
+        rbStartNow.addActionListener(e -> txtStartTime.setEnabled(false));
+        rbStartScheduled.addActionListener(e -> txtStartTime.setEnabled(true));
+
+        rbDuration.addActionListener(e -> {
+            txtDurationMinutes.setEnabled(true);
+            txtEndTime.setEnabled(false);
+        });
+        rbEndExact.addActionListener(e -> {
+            txtDurationMinutes.setEnabled(false);
+            txtEndTime.setEnabled(true);
+        });
+        rbUnlimited.addActionListener(e -> {
+            txtDurationMinutes.setEnabled(false);
+            txtEndTime.setEnabled(false);
+        });
+
+        JCheckBox chkLocked = new JCheckBox(
+                "Khóa nộp bài (Thí sinh không thể nộp code)",
+                snapshot != null && snapshot.isSubmissionsLocked()
+        );
+
+        JPanel startPanel = new JPanel(new MigLayout("insets 0, gap 6", "[][grow,fill]", "[][]"));
+        startPanel.add(rbStartNow, "span 2, wrap");
+        startPanel.add(rbStartScheduled);
+        startPanel.add(txtStartTime);
+
+        JPanel endPanel = new JPanel(new MigLayout("insets 0, gap 6", "[][grow,fill]", "[][][]"));
+        endPanel.add(rbDuration);
+        endPanel.add(txtDurationMinutes, "wrap");
+        endPanel.add(rbEndExact);
+        endPanel.add(txtEndTime, "wrap");
+        endPanel.add(rbUnlimited, "span 2");
+
+        dialog.add(new JLabel("Tên Kỳ Thi:"));
+        dialog.add(txtTitle, "wrap");
+        dialog.add(new JLabel("Thời Điểm Bắt Đầu:"), "top");
+        dialog.add(startPanel, "wrap");
+        dialog.add(new JLabel("Thời Gian Kết Thúc:"), "top");
+        dialog.add(endPanel, "wrap");
+        dialog.add(new JLabel("Trạng Thái Nộp Bài:"));
+        dialog.add(chkLocked, "wrap");
+
+        JButton btnCancel = new JButton("Hủy");
+        btnCancel.addActionListener(e -> dialog.dispose());
+
+        JButton btnSave = new JButton("Áp Dụng & Đồng Bộ");
+        btnSave.setBackground(new Color(79, 70, 229));
+        btnSave.setForeground(Color.WHITE);
+        btnSave.setFont(new Font("Segoe UI", Font.BOLD, 12));
+
+        btnSave.addActionListener(e -> {
+            String title = txtTitle.getText().trim();
+            if (title.isEmpty()) {
+                JOptionPane.showMessageDialog(dialog, "Vui lòng nhập Tên kỳ thi.", "Thiếu Thông Tin", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            boolean locked = chkLocked.isSelected();
+            Long startMs = null;
+            if (rbStartScheduled.isSelected()) {
+                try {
+                    startMs = parseContestDateTime(txtStartTime.getText(), "Thời gian bắt đầu");
+                } catch (IllegalArgumentException ex) {
+                    JOptionPane.showMessageDialog(dialog, ex.getMessage(), "Lỗi Nhập Liệu", JOptionPane.WARNING_MESSAGE);
+                    return;
+                }
+            }
+
+            boolean useStartForMinutes = false;
+            int durationMinutes = 0;
+            Long endMs = null;
+
+            if (rbDuration.isSelected()) {
+                try {
+                    durationMinutes = Integer.parseInt(txtDurationMinutes.getText().trim());
+                    if (durationMinutes <= 0) {
+                        throw new NumberFormatException("non-positive");
+                    }
+                } catch (NumberFormatException ex) {
+                    JOptionPane.showMessageDialog(dialog, "Thời lượng (phút) phải là số nguyên dương.", "Lỗi Nhập Liệu", JOptionPane.WARNING_MESSAGE);
+                    return;
+                }
+                if (rbStartNow.isSelected() && !locked) {
+                    useStartForMinutes = true;
+                } else {
+                    long baseStart = (startMs != null) ? startMs : System.currentTimeMillis();
+                    if (startMs == null) {
+                        startMs = baseStart;
+                    }
+                    endMs = baseStart + durationMinutes * 60_000L;
+                }
+            } else if (rbEndExact.isSelected()) {
+                try {
+                    endMs = parseContestDateTime(txtEndTime.getText(), "Thời gian kết thúc");
+                } catch (IllegalArgumentException ex) {
+                    JOptionPane.showMessageDialog(dialog, ex.getMessage(), "Lỗi Nhập Liệu", JOptionPane.WARNING_MESSAGE);
+                    return;
+                }
+                long effectiveStart = (startMs != null) ? startMs : System.currentTimeMillis();
+                if (endMs <= effectiveStart) {
+                    JOptionPane.showMessageDialog(dialog, "Thời gian kết thúc phải sau thời điểm bắt đầu.", "Lỗi Nhập Liệu", JOptionPane.WARNING_MESSAGE);
+                    return;
+                }
+            }
+
+            btnSave.setEnabled(false);
+            final boolean callStartForMinutes = useStartForMinutes;
+            final int finalDuration = durationMinutes;
+            final Long finalStartMs = startMs;
+            final Long finalEndMs = endMs;
+
+            CompletableFuture.supplyAsync(() -> callStartForMinutes
+                            ? controller.startContestForMinutes(finalDuration, title)
+                            : controller.setContestWindow(title, finalStartMs, finalEndMs, locked))
+                    .whenComplete((updatedState, error) -> SwingUtilities.invokeLater(() -> {
+                        if (error != null) {
+                            btnSave.setEnabled(true);
+                            String msg = error.getCause() != null ? error.getCause().getMessage() : error.getMessage();
+                            JOptionPane.showMessageDialog(dialog, "Không thể cập nhật giờ thi: " + msg, "Lỗi Hệ Thống", JOptionPane.ERROR_MESSAGE);
+                            return;
+                        }
+                        this.currentContestState = updatedState;
+                        refreshContestTimerDisplay();
+                        String logMsg = "Đã cập nhật cấu hình giờ thi [" + title + "] và đồng bộ tới thí sinh.";
+                        lblRecentEvent.setText(logMsg);
+                        queuePanel.appendDispatcherLog(logMsg, false);
+                        dialog.dispose();
+                    }));
+        });
+
+        JPanel btnPanel = new JPanel(new MigLayout("insets 6 0 0 0, gap 8", "[][]", "[]"));
+        btnPanel.add(btnCancel);
+        btnPanel.add(btnSave);
+        dialog.add(btnPanel, "span 2, align right");
+
+        dialog.pack();
+        dialog.setLocationRelativeTo(this);
+        dialog.setVisible(true);
+    }
+
+    private void extendContestAction() {
+        runContestActionAsync(
+                btnExtend15Min,
+                "Không thể gia hạn giờ thi",
+                () -> controller.extendContestMinutes(15),
+                state -> {
+                    this.currentContestState = state;
+                    refreshContestTimerDisplay();
+                    String msg = "Đã gia hạn thời gian làm bài thêm +15 phút.";
+                    lblRecentEvent.setText(msg);
+                    queuePanel.appendDispatcherLog(msg, false);
+                }
+        );
+    }
+
+    private void endContestAction() {
+        int confirm = JOptionPane.showConfirmDialog(
+                this,
+                "Bạn có chắc chắn muốn kết thúc kỳ thi ngay lập tức và khóa nộp bài toàn phòng thi?",
+                "Xác Nhận Kết Thúc Kỳ Thi",
+                JOptionPane.YES_NO_OPTION,
+                JOptionPane.WARNING_MESSAGE
+        );
+        if (confirm != JOptionPane.YES_OPTION) {
+            return;
+        }
+        runContestActionAsync(
+                btnEndContest,
+                "Không thể kết thúc kỳ thi",
+                controller::endContestNow,
+                state -> {
+                    this.currentContestState = state;
+                    refreshContestTimerDisplay();
+                    String msg = "Kỳ thi đã kết thúc và khóa nộp bài.";
+                    lblRecentEvent.setText(msg);
+                    queuePanel.appendDispatcherLog(msg, true);
+                }
+        );
+    }
+
+    private void syncProblemsToClientsAction() {
+        runContestActionAsync(
+                btnSyncClients,
+                "Không thể đồng bộ đề xuống Client",
+                controller::broadcastProblemsAndContestState,
+                deliveredCount -> {
+                    String msg = "Đã đồng bộ đề bài & giờ thi tới " + deliveredCount + " máy thí sinh đang trực tuyến.";
+                    lblRecentEvent.setText(msg);
+                    queuePanel.appendDispatcherLog(msg, false);
+                    JOptionPane.showMessageDialog(
+                            this,
+                            msg,
+                            "Đồng Bộ Thành Công",
+                            JOptionPane.INFORMATION_MESSAGE
+                    );
+                }
+        );
+    }
+
+    private <T> void runContestActionAsync(JButton button, String errorPrefix, Supplier<T> task, Consumer<T> onSuccess) {
+        button.setEnabled(false);
+        CompletableFuture.supplyAsync(task)
+                .whenComplete((result, error) -> SwingUtilities.invokeLater(() -> {
+                    button.setEnabled(true);
+                    if (error != null) {
+                        String errMsg = error.getCause() != null ? error.getCause().getMessage() : error.getMessage();
+                        queuePanel.appendDispatcherLog(errorPrefix + ": " + errMsg, true);
+                        JOptionPane.showMessageDialog(
+                                this,
+                                errorPrefix + ": " + errMsg,
+                                "Lỗi Hệ Thống",
+                                JOptionPane.ERROR_MESSAGE
+                        );
+                        return;
+                    }
+                    onSuccess.accept(result);
+                }));
+    }
+
     // =========================================================================
     // MasterUiListener Callbacks (All updates routed to Swing EDT)
     // =========================================================================
+
+    @Override
+    public void onContestStateChanged(ContestStateDTO state) {
+        SwingUtilities.invokeLater(() -> {
+            this.currentContestState = state;
+            refreshContestTimerDisplay();
+        });
+    }
 
     @Override
     public void onSubmissionQueued(SubmissionDTO submission) {
