@@ -1,12 +1,12 @@
 # Kế Hoạch Hoàn Thiện Toàn Bộ Dự Án PulseOJ
 
-> **Phạm vi:** Lộ trình từ trạng thái hiện tại trên nhánh `main` (commit `5a38057`, đã tích hợp **Quản lý thời gian đề thi & đồng bộ đề thời gian thực**, `scripts/`, `demo-samples/`, `README.md`) đến mức chạy thực tế 4 laptop qua mạng LAN, kết nối Neon PostgreSQL thật và bảo vệ đồ án cuối kỳ.
+> **Phạm vi:** Lộ trình từ trạng thái hiện tại trên nhánh `main` (commit `074ee2d`, bao gồm **Quản lý thời gian đề thi & đồng bộ đề thời gian thực**, kịch bản E2E mới trong `FullSystemInteractiveE2ETest` từ commit `f5adf0a`, `scripts/`, `demo-samples/`, `README.md`) đến mức chạy thực tế 4 laptop qua mạng LAN, kết nối Neon PostgreSQL thật và bảo vệ đồ án cuối kỳ.
 
 ---
 
 ## 1. Hiện trạng đã đạt được (Baseline)
 
-Toàn bộ kiến trúc 3 module (`common`, `backend`, `frontend`), tính năng **Quản lý thời gian đề thi & đồng bộ đề thời gian thực**, bộ script chạy nhanh (`scripts/`), bộ mã nguồn mẫu (`demo-samples/`), và tài liệu (`README.md`) đã được tích hợp trên `main`:
+Toàn bộ kiến trúc 3 module (`common`, `backend`, `frontend`), tính năng **Quản lý thời gian đề thi & đồng bộ đề thời gian thực**, kịch bản kiểm thử E2E **Timed Contest & Real-Time Problem Push** (`FullSystemInteractiveE2ETest` 4/4), bộ script chạy nhanh (`scripts/`), bộ mã nguồn mẫu (`demo-samples/`), và tài liệu (`README.md`) đã được tích hợp trên `main`:
 
 - **Module `common` & `schema.sql`**: Các DTO tuần tự hóa (`Serializable` + `serialVersionUID = 1L`), enums (`Language`, `Verdict`, `WorkerStatus`), interface RMI (`IMasterSubmissionService`, `IMasterClusterService`, `IJudgeWorkerService`, `IClientCallbackService`), `NetworkUtils` hỗ trợ lọc card mạng ảo (`utun`, `awdl`, `llw`, `bridge`, `tun`, `tap`, `veth`) và lấy địa chỉ broadcast từng subnet. Đã bổ sung `ContestStateDTO`, các trường lịch mở/đóng `availableFrom`/`availableUntil` + `isAvailableAt`/`getScheduleStatus` trong `ProblemDTO`, `getContestState()` trên `IMasterSubmissionService`, `onProblemsUpdated` / `onContestStateUpdated` trên `IClientCallbackService`, cùng cột `available_from`/`available_until` và 8 test case mỗi bài (`TWO_SUM`, `FACTORIAL`) trong `schema.sql`.
 - **TV1 — Master Server & Neon DB (`backend.db`, `backend.master`, `frontend.ui.master`)**:
@@ -27,14 +27,16 @@ Toàn bộ kiến trúc 3 module (`common`, `backend`, `frontend`), tính năng 
   - `scripts/run-tests.sh`, `scripts/run-master.sh`, `scripts/run-worker.sh`, `scripts/run-client.sh` tự phát hiện JDK 17+ và hỗ trợ cả `mvn` lẫn fallback `javac --release 17` + `~/.m2/repository`.
   - `demo-samples/` gồm 24 tệp mã nguồn mẫu cho `TWO_SUM` và `FACTORIAL` (`AC`, `WA`, `CE`, `TLE` bằng Java, C++17, Python 3) cùng `demo-samples/README.md`.
   - `README.md` tài liệu đầy đủ bằng tiếng Việt (kiến trúc, `.env`, firewall/ports, quản lý giờ thi thời gian thực, demo 1 máy & 4 laptop LAN, checklist bảo vệ).
-- **Kiểm định hiện có:** Chạy `./scripts/run-tests.sh --offline` biên dịch sạch cả 3 module (`common`, `backend`, `frontend`) bằng `javac --release 17` và đạt **91/91** test pass (`0` failed, `0` skipped — bao gồm thực thi `g++` C++17 và `python3` thật trong `CodeSandboxExecutorTest`, cùng các bài test cho `ContestStateDTO`/lịch mở đề và callback đẩy đề thời gian thực).
+- **Kiểm định hiện có:** Chạy `./scripts/run-tests.sh --offline` biên dịch sạch cả 3 module (`common`, `backend`, `frontend`) bằng `javac --release 17` và đạt **92/92** test offline pass (`0` failed, `0` skipped/assumed; `NeonConnectionTest` bỏ qua ở chế độ offline), trong đó:
+  - `FullSystemInteractiveE2ETest` (**4/4**): bao gồm kiểm thử E2E mới cho **Timed Contest & Real-Time Problem Push** (`NOT_STARTED` trả 0 đề và từ chối nộp bài; `startContestForMinutes` + `saveProblem` + `addTestCase` đẩy `onContestStateUpdated(RUNNING)` và `onProblemsUpdated` qua Reverse RMI, chấm Worker live tới `AC`; `endContestNow()` đẩy `ENDED` và khóa nộp bài).
+  - `MasterRmiServicesTest` (**12/12**), `ClientNetworkCallbackTest` (**11/11**), và `CodeSandboxExecutorTest` (**15/15** với Java, C++17 `g++` và Python 3 `python3` thật).
 
 ---
 
 ## 2. Trạng thái kiểm chứng & những phần còn lại
 
 - [ ] **Chưa chạy với Neon PostgreSQL thật:** Chưa có tệp `.env` (`NEON_DB_URL`) của người dùng tại môi trường phát triển hiện tại nên `NeonConnectionTest` và các luồng SQL thật trên Cloud DB chưa được xác minh end-to-end.
-- [ ] **Chưa chạy qua Maven (`mvn`) CLI chuẩn:** Máy hiện tại chưa cài binary `mvn` nên chưa chạy `mvn clean verify` / `mvn install` (đã có `scripts/run-tests.sh` fallback `javac --release 17` pass **91/91** test offline).
+- [ ] **Chưa chạy qua Maven (`mvn`) CLI chuẩn:** Máy hiện tại chưa cài binary `mvn` nên chưa chạy `mvn clean verify` / `mvn install` (đã có `scripts/run-tests.sh` fallback `javac --release 17` pass **92/92** test offline).
 - [x] **Đã test thực thi Java, C++17 và Python 3 thật trên Sandbox:** Máy hiện tại có đầy đủ JDK 17 (`javac --release 17`), `g++` (C++17) và `python3`; `CodeSandboxExecutorTest` và toàn bộ 24 tệp `demo-samples/` đều biên dịch/chạy thành công.
 - [ ] **Chưa kiểm thử thủ công UI Swing & mạng LAN 4 laptop thật:** Cần mở trực tiếp các cửa sổ (`run-master.sh`, `run-worker.sh`, `run-client.sh`) trên 4 laptop qua Wi-Fi/LAN phòng lab (firewall, DHCP, ephemeral RMI callback port).
 - [x] **Đã dọn dẹp worktree/nhánh WIP cũ và hoàn thiện script, bộ đề mẫu, `README.md`:** Đã prune/xóa 4 nhánh WIP (`swarm-*-1b9ef149`, `4f443310`, `e193fe81`, `668c9553`), tạo `scripts/`, `demo-samples/`, mở rộng 8 test cho `TWO_SUM` & `FACTORIAL` trong `schema.sql`, và cập nhật `README.md`.
@@ -62,7 +64,7 @@ Toàn bộ kiến trúc 3 module (`common`, `backend`, `frontend`), tính năng 
 - [ ] Kiểm thử tính bền vững dữ liệu (Persistence): tạo thí sinh, tạo đề bài + test case ẩn + lịch mở/đóng (`available_from`/`available_until`), nộp bài, tắt `MasterAppLauncher` rồi mở lại để xác nhận toàn bộ dữ liệu và bảng xếp hạng vẫn khôi phục đầy đủ từ Neon DB.
 
 ### Giai đoạn 3 — Kiểm thử đa ngôn ngữ & Giao diện Swing (UI/UX QA)
-- [x] Chạy biên dịch 3 module và toàn bộ suite kiểm thử offline (`./scripts/run-tests.sh --offline`) trên máy có đủ `javac`, `g++`, `python3` — đạt **91/91** pass (bao gồm `CodeSandboxExecutorTest` cho Java, C++17, Python 3 và các suite `MasterRmiServicesTest`, `ClientNetworkCallbackTest`, `ProblemAndSubmissionDAOTest`, `FullSystemInteractiveE2ETest`).
+- [x] Chạy biên dịch 3 module và toàn bộ suite kiểm thử offline (`./scripts/run-tests.sh --offline`) trên máy có đủ `javac`, `g++`, `python3` — đạt **92/92** pass (bao gồm `FullSystemInteractiveE2ETest` **4/4** với kịch bản E2E Timed Contest & Real-Time Problem Push, `MasterRmiServicesTest` **12/12**, `ClientNetworkCallbackTest` **11/11**, `CodeSandboxExecutorTest` **15/15** cho Java/C++17/Python 3, cùng `ProblemAndSubmissionDAOTest` và các suite khác).
 - [ ] Khởi chạy lần lượt bằng `./scripts/run-master.sh`, `./scripts/run-worker.sh`, `./scripts/run-client.sh` để nghiệm thu trực quan toàn bộ UI Swing:
   - `MasterMainFrame`: tạo đơn lẻ & tạo hàng loạt thí sinh, cấp lại mật khẩu, khóa/mở khóa tài khoản, CRUD đề bài & test case, cấu hình **Cài Đặt Giờ Thi** / **+15 Phút** / **Kết Thúc Ngay** / **Đồng Bộ Đề Xuống Client**, gửi **Thông báo phòng thi**, kiểm tra bảng **Live Queue** và **Failover Log**.
   - `WorkerMainFrame`: bật/tắt **Chế độ Demo Chậm (400ms/test)**, quan sát `ProcessBuilder Console` và tiến độ từng test, bấm **Giả lập sập máy chấm (Kill Node)** và đóng cửa sổ gọn gàng.
