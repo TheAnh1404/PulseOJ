@@ -155,6 +155,7 @@ public class NeonDataSourceConfig {
 
             // Execute schema.sql to ensure tables exist
             executeSchemaInit();
+            ensureProblemScheduleColumns();
 
             isInitialized = true;
             isMockMode = false;
@@ -265,6 +266,22 @@ public class NeonDataSourceConfig {
             }
         } else {
             logger.info("schema.sql not found at project root. Skipping automatic migration.");
+        }
+    }
+
+    /**
+     * Ensures problem schedule columns exist even when schema.sql is unavailable in the working directory.
+     */
+    private static void ensureProblemScheduleColumns() {
+        if (dataSource == null) {
+            return;
+        }
+        try (Connection conn = dataSource.getConnection();
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("ALTER TABLE problems ADD COLUMN IF NOT EXISTS available_from TIMESTAMP WITH TIME ZONE");
+            stmt.execute("ALTER TABLE problems ADD COLUMN IF NOT EXISTS available_until TIMESTAMP WITH TIME ZONE");
+        } catch (SQLException e) {
+            logger.debug("Schedule column migration note: {}", e.getMessage());
         }
     }
 

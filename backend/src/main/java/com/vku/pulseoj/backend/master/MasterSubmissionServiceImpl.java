@@ -5,6 +5,7 @@ import com.vku.pulseoj.backend.db.ContestantAccountDAO;
 import com.vku.pulseoj.backend.db.ProblemDAO;
 import com.vku.pulseoj.backend.db.SubmissionDAO;
 import com.vku.pulseoj.backend.discovery.ClusterMonitorListener;
+import com.vku.pulseoj.common.dto.ContestStateDTO;
 import com.vku.pulseoj.common.dto.ContestantDTO;
 import com.vku.pulseoj.common.dto.LoginRequestDTO;
 import com.vku.pulseoj.common.dto.LoginResponseDTO;
@@ -36,8 +37,13 @@ public class MasterSubmissionServiceImpl extends UnicastRemoteObject implements 
     private final ProblemDAO problemDAO;
     private final SubmissionDAO submissionDAO;
     private final SubmissionDispatcher dispatcher;
+    private final Object contestStateLock = new Object();
+    private volatile String contestTitle = "Kỳ Thi Lập Trình PulseOJ";
     private volatile long contestStartTime = System.currentTimeMillis();
     private volatile boolean explicitContestStartTime = false;
+    private volatile Long scheduledStartTime = null;
+    private volatile Long contestEndTime = null;
+    private volatile boolean submissionsLocked = false;
 
     // Map submissionId -> Client callback stub
     private final Map<Integer, IClientCallbackService> submissionCallbacks = new ConcurrentHashMap<>();
@@ -66,8 +72,107 @@ public class MasterSubmissionServiceImpl extends UnicastRemoteObject implements 
         if (contestStartTime <= 0) {
             throw new IllegalArgumentException("contestStartTime must be positive");
         }
-        this.contestStartTime = contestStartTime;
-        this.explicitContestStartTime = true;
+        synchronized (contestStateLock) {
+            this.contestStartTime = contestStartTime;
+            this.explicitContestStartTime = true;
+        }
+    }
+
+    public ContestStateDTO setContestWindow(String title, Long startTimeMs, Long endTimeMs, boolean locked) {
+        long now = System.currentTimeMillis();
+        synchronized (contestStateLock) {
+            if (title != null && !title.isBlank()) {
+                this.contestTitle = title.trim();
+            }
+            this.scheduledStartTime = startTimeMs;
+            if (startTimeMs != null) {
+                this.contestStartTime = startTimeMs;
+                this.explicitContestStartTime = true;
+            } else if (this.contestStartTime > now) {
+                this.contestStartTime = now;
+                this.explicitContestStartTime = false;
+            }
+            this.contestEndTime = endTimeMs;
+            this.submissionsLocked = locked;
+            return buildContestStateSnapshot(now);
+        }
+    }
+
+    public ContestStateDTO startContestForMinutes(int durationMinutes, String title) {
+        if (durationMinutes <= 0) {
+            throw new IllegalArgumentException("durationMinutes must be positive");
+        }
+        long now = System.currentTimeMillis();
+        synchronized (contestStateLock) {
+            if (title != null && !title.isBlank()) {
+                this.contestTitle = title.trim();
+            }
+            this.contestStartTime = now;
+            this.explicitContestStartTime = true;
+            this.scheduledStartTime = now;
+            this.contestEndTime = now + durationMinutes * 60_000L;
+            this.submissionsLocked = false;
+            return buildContestStateSnapshot(now);
+        }
+    }
+
+    public ContestStateDTO extendContestMinutes(int extraMinutes) {
+        if (extraMinutes <= 0) {
+            throw new IllegalArgumentException("extraMinutes must be positive");
+        }
+        long now = System.currentTimeMillis();
+        synchronized (contestStateLock) {
+            long base = (this.contestEndTime != null && this.contestEndTime > now)
+                    ? this.contestEndTime
+                    : now;
+            this.contestEndTime = base + extraMinutes * 60_000L;
+            this.submissionsLocked = false;
+            return buildContestStateSnapshot(now);
+        }
+    }
+
+    public ContestStateDTO endContestNow() {
+        long now = System.currentTimeMillis();
+        synchronized (contestStateLock) {
+            if (this.scheduledStartTime != null && this.scheduledStartTime > now) {
+                this.scheduledStartTime = now;
+            }
+            this.contestEndTime = now;
+            this.submissionsLocked = true;
+            return buildContestStateSnapshot(now);
+        }
+    }
+
+    @Override
+    public ContestStateDTO getContestState() throws RemoteException {
+        return buildContestStateSnapshot(System.currentTimeMillis());
+    }
+
+    private ContestStateDTO buildContestStateSnapshot(long now) {
+        synchronized (contestStateLock) {
+            String status;
+            long remainingMs;
+            if (scheduledStartTime != null && now < scheduledStartTime) {
+                status = "NOT_STARTED";
+                remainingMs = Math.max(0L, scheduledStartTime - now);
+            } else if (submissionsLocked || (contestEndTime != null && now >= contestEndTime)) {
+                status = "ENDED";
+                remainingMs = 0L;
+            } else {
+                status = "RUNNING";
+                remainingMs = contestEndTime != null ? Math.max(0L, contestEndTime - now) : -1L;
+            }
+            Long dtoStartTime = scheduledStartTime != null ? scheduledStartTime : contestStartTime;
+            return new ContestStateDTO(
+                    contestTitle,
+                    now,
+                    dtoStartTime,
+                    contestEndTime,
+                    submissionsLocked,
+                    status,
+                    remainingMs
+            );
+        }
     }
 
     public void setMonitorListener(ClusterMonitorListener listener) {
@@ -163,12 +268,29 @@ public class MasterSubmissionServiceImpl extends UnicastRemoteObject implements 
 
     @Override
     public List<ProblemDTO> getAllProblems() throws RemoteException {
-        return problemDAO.getAllProblems();
+        long now = System.currentTimeMillis();
+        ContestStateDTO state = buildContestStateSnapshot(now);
+        if ("NOT_STARTED".equals(state.getStatus())) {
+            return List.of();
+        }
+        return problemDAO.getVisibleProblems(now);
     }
 
     @Override
     public ProblemDTO getProblemById(int problemId) throws RemoteException {
-        return problemDAO.getProblemById(problemId, false);
+        long now = System.currentTimeMillis();
+        ContestStateDTO state = buildContestStateSnapshot(now);
+        if ("NOT_STARTED".equals(state.getStatus())) {
+            return null;
+        }
+        ProblemDTO problem = problemDAO.getProblemById(problemId, false);
+        if (problem == null) {
+            return null;
+        }
+        if (problem.getAvailableFrom() != null && now < problem.getAvailableFrom()) {
+            return null;
+        }
+        return problem;
     }
 
     @Override
@@ -200,6 +322,32 @@ public class MasterSubmissionServiceImpl extends UnicastRemoteObject implements 
         }
         if (submission.getContestantUsername() == null || submission.getContestantUsername().isBlank()) {
             submission.setContestantUsername(contestant.getUsername());
+        }
+
+        long now = System.currentTimeMillis();
+        ContestStateDTO contestState = buildContestStateSnapshot(now);
+        if (!contestState.isSubmissionAllowedAt(now)) {
+            if ("NOT_STARTED".equals(contestState.getStatus())) {
+                throw new RemoteException("Chưa đến giờ mở đề kỳ thi. Vui lòng chờ đến thời gian bắt đầu.");
+            }
+            if (contestState.isSubmissionsLocked()) {
+                throw new RemoteException("Hệ thống đã khóa nộp bài. Đã hết thời gian nộp bài.");
+            }
+            throw new RemoteException("Đã hết thời gian nộp bài của kỳ thi.");
+        }
+
+        if (submission.getProblemId() == null) {
+            throw new RemoteException("Đề bài không hợp lệ.");
+        }
+        ProblemDTO problem = problemDAO.getProblemById(submission.getProblemId(), false);
+        if (problem == null) {
+            throw new RemoteException("Không tìm thấy đề bài (id=" + submission.getProblemId() + ").");
+        }
+        if (!problem.isAvailableAt(now)) {
+            if ("UPCOMING".equals(problem.getScheduleStatus(now))) {
+                throw new RemoteException("Chưa đến giờ mở đề [" + problem.getCode() + "].");
+            }
+            throw new RemoteException("Đã hết thời gian nộp bài cho đề [" + problem.getCode() + "].");
         }
 
         try {
@@ -332,6 +480,59 @@ public class MasterSubmissionServiceImpl extends UnicastRemoteObject implements 
             }
         }
         logger.info("Broadcasted system announcement to {} connected client(s).", notifiedCount);
+        return notifiedCount;
+    }
+
+    /**
+     * Broadcasts the latest contest window state and visible problem list to all
+     * connected contestant callbacks, removing unreachable dead stubs.
+     */
+    public int broadcastProblemsAndContestState() {
+        long now = System.currentTimeMillis();
+        ContestStateDTO state = buildContestStateSnapshot(now);
+        List<ProblemDTO> problems = "NOT_STARTED".equals(state.getStatus())
+                ? List.of()
+                : problemDAO.getVisibleProblems(now);
+
+        int notifiedCount = 0;
+        for (Map.Entry<Integer, IClientCallbackService> entry : clientCallbacks.entrySet()) {
+            Integer contestantId = entry.getKey();
+            IClientCallbackService callback = entry.getValue();
+            try {
+                callback.onContestStateUpdated(state);
+                logPacket(
+                        "RMI-CALLBACK",
+                        "Master:RMI/" + SERVICE_NAME,
+                        "Client#" + contestantId,
+                        128,
+                        "onContestStateUpdated(" + state.getStatus() + ")",
+                        "status=" + state.getStatus()
+                                + ", locked=" + state.isSubmissionsLocked()
+                                + ", remainingMs=" + state.getRemainingMs()
+                );
+
+                callback.onProblemsUpdated(problems);
+                logPacket(
+                        "RMI-CALLBACK",
+                        "Master:RMI/" + SERVICE_NAME,
+                        "Client#" + contestantId,
+                        (problems != null ? problems.size() * 128 : 0) + 64,
+                        "onProblemsUpdated(" + (problems != null ? problems.size() : 0) + ")",
+                        "problems=" + (problems != null ? problems.size() : 0)
+                );
+
+                notifiedCount++;
+            } catch (RemoteException re) {
+                logger.info("Client stub for contestant #{} is unreachable during contest/problem broadcast. Removing dead callback: {}",
+                        contestantId, re.getMessage());
+                clientCallbacks.remove(contestantId, callback);
+            } catch (Exception e) {
+                logger.warn("Error broadcasting contest state/problems to contestant #{}: {}",
+                        contestantId, e.getMessage());
+            }
+        }
+        logger.info("Broadcasted contest state ({}) and {} visible problem(s) to {} connected client(s).",
+                state.getStatus(), problems.size(), notifiedCount);
         return notifiedCount;
     }
 }

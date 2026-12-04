@@ -9,6 +9,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -50,6 +52,11 @@ public class ProblemDAO {
         p1Tests.add(new TestCaseDTO(1, p1Id, 1, "2 3", "5", true));
         p1Tests.add(new TestCaseDTO(2, p1Id, 2, "-10 10", "0", false));
         p1Tests.add(new TestCaseDTO(3, p1Id, 3, "1000000 2000000", "3000000", false));
+        p1Tests.add(new TestCaseDTO(4, p1Id, 4, "0 0", "0", false));
+        p1Tests.add(new TestCaseDTO(5, p1Id, 5, "-1000000000 1000000000", "0", false));
+        p1Tests.add(new TestCaseDTO(6, p1Id, 6, "-50 -75", "-125", false));
+        p1Tests.add(new TestCaseDTO(7, p1Id, 7, "123456789 987654321", "1111111110", false));
+        p1Tests.add(new TestCaseDTO(8, p1Id, 8, "1000000000 1000000000", "2000000000", false));
         MOCK_TEST_CASES.put(p1Id, p1Tests);
         p1.setTestCases(p1Tests);
 
@@ -63,9 +70,14 @@ public class ProblemDAO {
         MOCK_PROBLEMS_BY_CODE.put("FACTORIAL", p2);
 
         List<TestCaseDTO> p2Tests = new ArrayList<>();
-        p2Tests.add(new TestCaseDTO(4, p2Id, 1, "5", "120", true));
-        p2Tests.add(new TestCaseDTO(5, p2Id, 2, "0", "1", false));
-        p2Tests.add(new TestCaseDTO(6, p2Id, 3, "10", "3628800", false));
+        p2Tests.add(new TestCaseDTO(9, p2Id, 1, "5", "120", true));
+        p2Tests.add(new TestCaseDTO(10, p2Id, 2, "0", "1", false));
+        p2Tests.add(new TestCaseDTO(11, p2Id, 3, "1", "1", false));
+        p2Tests.add(new TestCaseDTO(12, p2Id, 4, "3", "6", false));
+        p2Tests.add(new TestCaseDTO(13, p2Id, 5, "6", "720", false));
+        p2Tests.add(new TestCaseDTO(14, p2Id, 6, "8", "40320", false));
+        p2Tests.add(new TestCaseDTO(15, p2Id, 7, "10", "3628800", false));
+        p2Tests.add(new TestCaseDTO(16, p2Id, 8, "12", "479001600", false));
         MOCK_TEST_CASES.put(p2Id, p2Tests);
         p2.setTestCases(p2Tests);
     }
@@ -86,22 +98,15 @@ public class ProblemDAO {
         }
 
         List<ProblemDTO> list = new ArrayList<>();
-        String sql = "SELECT id, code, title, description, time_limit_ms, memory_limit_mb FROM problems ORDER BY id ASC";
+        String sql = "SELECT id, code, title, description, time_limit_ms, memory_limit_mb, available_from, available_until " +
+                     "FROM problems ORDER BY id ASC";
         try (Connection conn = NeonDataSourceConfig.getConnection()) {
             Map<Integer, List<TestCaseDTO>> sampleTestsByProblem = getAllSampleTestCasesGrouped(conn);
             try (PreparedStatement ps = conn.prepareStatement(sql);
                  ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    int problemId = rs.getInt("id");
-                    ProblemDTO p = new ProblemDTO(
-                            problemId,
-                            rs.getString("code"),
-                            rs.getString("title"),
-                            rs.getString("description"),
-                            rs.getInt("time_limit_ms"),
-                            rs.getInt("memory_limit_mb")
-                    );
-                    p.setTestCases(sampleTestsByProblem.getOrDefault(problemId, List.of()));
+                    ProblemDTO p = mapProblemRow(rs);
+                    p.setTestCases(sampleTestsByProblem.getOrDefault(p.getId(), List.of()));
                     list.add(p);
                 }
             }
@@ -109,6 +114,35 @@ public class ProblemDAO {
             logger.error("Error retrieving problems from DB: {}", e.getMessage());
         }
         return list;
+    }
+
+    /**
+     * Retrieves only problems currently open for submission at {@code nowMs}
+     * (with sample test cases only).
+     */
+    public List<ProblemDTO> getAvailableProblems(long nowMs) {
+        List<ProblemDTO> available = new ArrayList<>();
+        for (ProblemDTO p : getAllProblems()) {
+            if (p.isAvailableAt(nowMs)) {
+                available.add(p);
+            }
+        }
+        return available;
+    }
+
+    /**
+     * Retrieves problems visible to contestants at {@code nowMs} (OPEN or CLOSED,
+     * hiding UPCOMING problems whose {@code availableFrom} is still in the future),
+     * with sample test cases only.
+     */
+    public List<ProblemDTO> getVisibleProblems(long nowMs) {
+        List<ProblemDTO> visible = new ArrayList<>();
+        for (ProblemDTO p : getAllProblems()) {
+            if (p.getAvailableFrom() == null || nowMs >= p.getAvailableFrom()) {
+                visible.add(p);
+            }
+        }
+        return visible;
     }
 
     private Map<Integer, List<TestCaseDTO>> getAllSampleTestCasesGrouped(Connection conn) {
@@ -148,20 +182,14 @@ public class ProblemDAO {
             return null;
         }
 
-        String sql = "SELECT id, code, title, description, time_limit_ms, memory_limit_mb FROM problems WHERE id = ?";
+        String sql = "SELECT id, code, title, description, time_limit_ms, memory_limit_mb, available_from, available_until " +
+                     "FROM problems WHERE id = ?";
         try (Connection conn = NeonDataSourceConfig.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setInt(1, problemId);
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
-                    ProblemDTO p = new ProblemDTO(
-                            rs.getInt("id"),
-                            rs.getString("code"),
-                            rs.getString("title"),
-                            rs.getString("description"),
-                            rs.getInt("time_limit_ms"),
-                            rs.getInt("memory_limit_mb")
-                    );
+                    ProblemDTO p = mapProblemRow(rs);
                     p.setTestCases(getTestCasesForProblem(conn, problemId, includeHidden));
                     return p;
                 }
@@ -252,8 +280,8 @@ public class ProblemDAO {
             }
         }
 
-        String sql = "INSERT INTO problems (code, title, description, time_limit_ms, memory_limit_mb) " +
-                     "VALUES (?, ?, ?, ?, ?) RETURNING id";
+        String sql = "INSERT INTO problems (code, title, description, time_limit_ms, memory_limit_mb, available_from, available_until) " +
+                     "VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id";
         try (Connection conn = NeonDataSourceConfig.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, normalizedCode);
@@ -261,6 +289,8 @@ public class ProblemDAO {
             ps.setString(3, safeDescription);
             ps.setInt(4, problem.getTimeLimitMs());
             ps.setInt(5, problem.getMemoryLimitMb());
+            setNullableTimestamp(ps, 6, problem.getAvailableFrom());
+            setNullableTimestamp(ps, 7, problem.getAvailableUntil());
 
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
@@ -318,6 +348,8 @@ public class ProblemDAO {
                 existing.setDescription(safeDescription);
                 existing.setTimeLimitMs(problem.getTimeLimitMs());
                 existing.setMemoryLimitMb(problem.getMemoryLimitMb());
+                existing.setAvailableFrom(problem.getAvailableFrom());
+                existing.setAvailableUntil(problem.getAvailableUntil());
 
                 MOCK_PROBLEMS.put(existing.getId(), existing);
                 MOCK_PROBLEMS_BY_CODE.put(normalizedCode, existing);
@@ -329,8 +361,8 @@ public class ProblemDAO {
             }
         }
 
-        String sql = "UPDATE problems SET code = ?, title = ?, description = ?, time_limit_ms = ?, memory_limit_mb = ? " +
-                     "WHERE id = ?";
+        String sql = "UPDATE problems SET code = ?, title = ?, description = ?, time_limit_ms = ?, memory_limit_mb = ?, " +
+                     "available_from = ?, available_until = ? WHERE id = ?";
         try (Connection conn = NeonDataSourceConfig.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, normalizedCode);
@@ -338,7 +370,9 @@ public class ProblemDAO {
             ps.setString(3, safeDescription);
             ps.setInt(4, problem.getTimeLimitMs());
             ps.setInt(5, problem.getMemoryLimitMb());
-            ps.setInt(6, problem.getId());
+            setNullableTimestamp(ps, 6, problem.getAvailableFrom());
+            setNullableTimestamp(ps, 7, problem.getAvailableUntil());
+            ps.setInt(8, problem.getId());
 
             if (ps.executeUpdate() == 0) {
                 throw new SQLException("Problem not found with id: " + problem.getId());
@@ -590,9 +624,33 @@ public class ProblemDAO {
         return null;
     }
 
+    private ProblemDTO mapProblemRow(ResultSet rs) throws SQLException {
+        Timestamp tsFrom = rs.getTimestamp("available_from");
+        Timestamp tsUntil = rs.getTimestamp("available_until");
+        return new ProblemDTO(
+                rs.getInt("id"),
+                rs.getString("code"),
+                rs.getString("title"),
+                rs.getString("description"),
+                rs.getInt("time_limit_ms"),
+                rs.getInt("memory_limit_mb"),
+                tsFrom != null ? tsFrom.getTime() : null,
+                tsUntil != null ? tsUntil.getTime() : null
+        );
+    }
+
+    private void setNullableTimestamp(PreparedStatement ps, int index, Long epochMs) throws SQLException {
+        if (epochMs != null) {
+            ps.setTimestamp(index, new Timestamp(epochMs));
+        } else {
+            ps.setNull(index, Types.TIMESTAMP_WITH_TIMEZONE);
+        }
+    }
+
     private ProblemDTO shallowCopy(ProblemDTO orig) {
         return new ProblemDTO(orig.getId(), orig.getCode(), orig.getTitle(), orig.getDescription(),
-                orig.getTimeLimitMs(), orig.getMemoryLimitMb());
+                orig.getTimeLimitMs(), orig.getMemoryLimitMb(),
+                orig.getAvailableFrom(), orig.getAvailableUntil());
     }
 
     private TestCaseDTO shallowCopyTestCase(TestCaseDTO orig) {

@@ -245,4 +245,77 @@ public class ProblemAndSubmissionDAOTest {
         assertTrue(saved.getSubmittedAt() >= before && saved.getSubmittedAt() <= after,
                 "saveSubmission must stamp authoritative Master Server time instead of trusting client clock");
     }
+
+    @Test
+    void mockSeedProblemsMatchSchemaTestCaseCounts() {
+        List<TestCaseDTO> twoSumFull = problemDAO.getTestCasesForProblem(1, true);
+        List<TestCaseDTO> twoSumSample = problemDAO.getTestCasesForProblem(1, false);
+        assertEquals(8, twoSumFull.size(), "TWO_SUM mock seed must have 8 test cases");
+        assertEquals(1, twoSumSample.size(), "TWO_SUM mock seed must have 1 sample test case");
+
+        List<TestCaseDTO> factorialFull = problemDAO.getTestCasesForProblem(2, true);
+        List<TestCaseDTO> factorialSample = problemDAO.getTestCasesForProblem(2, false);
+        assertEquals(8, factorialFull.size(), "FACTORIAL mock seed must have 8 test cases");
+        assertEquals(1, factorialSample.size(), "FACTORIAL mock seed must have 1 sample test case");
+    }
+
+    @Test
+    void schedulePersistenceAndVisibilityFiltering() throws Exception {
+        long now = System.currentTimeMillis();
+
+        ProblemDTO upcoming = new ProblemDTO(null, uniqueCode("upc"), "Upcoming Problem", "Desc", 1000, 256,
+                now + 60_000L, now + 120_000L);
+        ProblemDTO open = new ProblemDTO(null, uniqueCode("opn"), "Open Problem", "Desc", 1000, 256,
+                now - 60_000L, now + 60_000L);
+        ProblemDTO closed = new ProblemDTO(null, uniqueCode("cls"), "Closed Problem", "Desc", 1000, 256,
+                now - 120_000L, now - 1_000L);
+
+        upcoming = problemDAO.saveProblem(upcoming);
+        open = problemDAO.saveProblem(open);
+        closed = problemDAO.saveProblem(closed);
+
+        problemDAO.addTestCase(new TestCaseDTO(null, open.getId(), 1, "1", "1", true));
+        problemDAO.addTestCase(new TestCaseDTO(null, open.getId(), 2, "2", "2", false));
+
+        ProblemDTO fetchedOpen = problemDAO.getProblemById(open.getId(), false);
+        assertNotNull(fetchedOpen);
+        assertEquals(open.getAvailableFrom(), fetchedOpen.getAvailableFrom());
+        assertEquals(open.getAvailableUntil(), fetchedOpen.getAvailableUntil());
+        assertEquals(1, fetchedOpen.getTestCases().size(), "Only sample test case should be returned");
+
+        // Update schedule on upcoming -> make it open, and clear schedule on closed -> make it open
+        ProblemDTO updatedUpcoming = new ProblemDTO(upcoming.getId(), upcoming.getCode(), upcoming.getTitle(),
+                upcoming.getDescription(), upcoming.getTimeLimitMs(), upcoming.getMemoryLimitMb(),
+                now + 120_000L, now + 240_000L);
+        problemDAO.updateProblem(updatedUpcoming);
+        ProblemDTO reloadedUpcoming = problemDAO.getProblemById(upcoming.getId(), true);
+        assertEquals(now + 120_000L, reloadedUpcoming.getAvailableFrom());
+        assertEquals(now + 240_000L, reloadedUpcoming.getAvailableUntil());
+
+        final int upcomingId = upcoming.getId();
+        final int openId = open.getId();
+        final int closedId = closed.getId();
+
+        // getAllProblems returns all problems (Master admin view)
+        List<ProblemDTO> all = problemDAO.getAllProblems();
+        assertTrue(all.stream().anyMatch(p -> p.getId() == upcomingId));
+        assertTrue(all.stream().anyMatch(p -> p.getId() == openId));
+        assertTrue(all.stream().anyMatch(p -> p.getId() == closedId));
+
+        // getVisibleProblems(now) hides UPCOMING, keeps OPEN and CLOSED
+        List<ProblemDTO> visible = problemDAO.getVisibleProblems(now);
+        assertFalse(visible.stream().anyMatch(p -> p.getId() == upcomingId));
+        assertTrue(visible.stream().anyMatch(p -> p.getId() == openId));
+        assertTrue(visible.stream().anyMatch(p -> p.getId() == closedId));
+        ProblemDTO openFromVisible = visible.stream().filter(p -> p.getId() == openId).findFirst().orElseThrow();
+        assertEquals(1, openFromVisible.getTestCases().size(), "getVisibleProblems must include sample test cases only");
+
+        // getAvailableProblems(now) returns only OPEN problems
+        List<ProblemDTO> available = problemDAO.getAvailableProblems(now);
+        assertFalse(available.stream().anyMatch(p -> p.getId() == upcomingId));
+        assertTrue(available.stream().anyMatch(p -> p.getId() == openId));
+        assertFalse(available.stream().anyMatch(p -> p.getId() == closedId));
+        ProblemDTO openFromAvailable = available.stream().filter(p -> p.getId() == openId).findFirst().orElseThrow();
+        assertEquals(1, openFromAvailable.getTestCases().size(), "getAvailableProblems must include sample test cases only");
+    }
 }
