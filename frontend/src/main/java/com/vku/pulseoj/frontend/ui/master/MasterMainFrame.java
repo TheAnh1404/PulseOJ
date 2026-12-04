@@ -73,6 +73,8 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
     private volatile ContestStateDTO currentContestState;
     private volatile String lastContestStatus;
     private final AtomicBoolean autoBroadcastInFlight = new AtomicBoolean(false);
+    private volatile Long nextProblemBoundaryMs;
+    private final AtomicBoolean problemAutoBroadcastInFlight = new AtomicBoolean(false);
 
     public MasterMainFrame(MasterBackendController controller) {
         super("PulseOJ - Master Server & Distributed Cluster Controller");
@@ -92,6 +94,7 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
         // Instantiate Panels
         contestantPanel = new ContestantManagementPanel(controller);
         problemPanel = new ProblemManagementPanel(controller);
+        problemPanel.setOnProblemsScheduleMutated(this::refreshNextProblemBoundaryAsync);
         queuePanel = new SubmissionQueuePanel(controller);
         clusterMonitorPanel = new ClusterMonitorPanel(controller);
 
@@ -218,7 +221,8 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
         // Initialize Contest Timer state & 1s Swing Timer
         this.currentContestState = controller.getContestState();
         refreshContestTimerDisplay(false);
-        this.contestTimer = new Timer(1000, e -> refreshContestTimerDisplay(true));
+        refreshNextProblemBoundaryAsync();
+        this.contestTimer = new Timer(1000, e -> onContestTimerTick());
         this.contestTimer.setRepeats(true);
         this.contestTimer.start();
 
@@ -230,6 +234,7 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
         new Thread(() -> {
             try {
                 controller.startServer(1099, this, clusterMonitorPanel);
+                this.nextProblemBoundaryMs = controller.getNextProblemScheduleBoundaryMs(System.currentTimeMillis());
                 boolean mockMode = controller.isMockDbMode();
                 boolean dbConnected = !mockMode && controller.testDbConnection();
 
@@ -344,6 +349,7 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
         lblServerStatus.setText("Status: Stopping...");
         CompletableFuture.runAsync(() -> {
             try {
+                controller.abortAuthorVerification();
                 controller.stopServer();
             } catch (Exception ex) {
                 logger.error("Error stopping Master Server during shutdown: {}", ex.getMessage(), ex);
@@ -371,6 +377,52 @@ public class MasterMainFrame extends JFrame implements MasterUiListener {
                 BorderFactory.createLineBorder(borderColor, 1),
                 BorderFactory.createEmptyBorder(5, 10, 5, 10)
         ));
+    }
+
+    private void onContestTimerTick() {
+        refreshContestTimerDisplay(true);
+        problemPanel.refreshScheduleBadges();
+        checkProblemScheduleBoundary();
+    }
+
+    private void refreshNextProblemBoundaryAsync() {
+        if (shuttingDown.get()) {
+            return;
+        }
+        CompletableFuture.runAsync(() -> {
+            try {
+                this.nextProblemBoundaryMs = controller.getNextProblemScheduleBoundaryMs(System.currentTimeMillis());
+            } catch (Exception ex) {
+                logger.warn("Failed to refresh next problem schedule boundary: {}", ex.getMessage());
+            }
+        });
+    }
+
+    private void checkProblemScheduleBoundary() {
+        Long boundary = this.nextProblemBoundaryMs;
+        if (boundary == null || shuttingDown.get()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now >= boundary && problemAutoBroadcastInFlight.compareAndSet(false, true)) {
+            CompletableFuture.runAsync(() -> {
+                try {
+                    int delivered = controller.broadcastProblemsAndContestState();
+                    long freshNow = System.currentTimeMillis();
+                    this.nextProblemBoundaryMs = controller.getNextProblemScheduleBoundaryMs(freshNow);
+                    SwingUtilities.invokeLater(() -> {
+                        problemPanel.refreshScheduleBadges();
+                        String note = "Đến mốc lịch đề bài — đã tự động đồng bộ danh sách đề tới " + delivered + " thí sinh.";
+                        lblRecentEvent.setText(note);
+                        queuePanel.appendDispatcherLog(note, false);
+                    });
+                } catch (Exception ex) {
+                    logger.warn("Auto-broadcast on problem schedule boundary failed: {}", ex.getMessage());
+                } finally {
+                    problemAutoBroadcastInFlight.set(false);
+                }
+            });
+        }
     }
 
     private void refreshContestTimerDisplay() {
