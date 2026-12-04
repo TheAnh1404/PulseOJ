@@ -1,5 +1,6 @@
 package com.vku.pulseoj.backend.master;
 
+import com.vku.pulseoj.common.dto.ContestStateDTO;
 import com.vku.pulseoj.common.dto.ContestantDTO;
 import com.vku.pulseoj.common.dto.JudgeResultDTO;
 import com.vku.pulseoj.common.dto.SubmissionDTO;
@@ -42,6 +43,12 @@ public interface MasterUiListener {
      * Fired when a contestant logs in or is modified.
      */
     void onContestantUpdated(ContestantDTO contestant);
+
+    /**
+     * Fired when the contest window state (title, start/end window, lock status) changes.
+     */
+    default void onContestStateChanged(ContestStateDTO state) {
+    }
 
     /**
      * Fired when general system status or log message occurs.

@@ -5,6 +5,7 @@ import com.vku.pulseoj.backend.db.NeonDataSourceConfig;
 import com.vku.pulseoj.backend.db.ProblemDAO;
 import com.vku.pulseoj.backend.db.SubmissionDAO;
 import com.vku.pulseoj.backend.discovery.ClusterMonitorListener;
+import com.vku.pulseoj.common.dto.ContestStateDTO;
 import com.vku.pulseoj.common.dto.ContestantDTO;
 import com.vku.pulseoj.common.dto.JudgeResultDTO;
 import com.vku.pulseoj.common.dto.LoginRequestDTO;
@@ -26,7 +27,10 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.net.ServerSocket;
 import java.rmi.RemoteException;
+import java.rmi.registry.LocateRegistry;
+import java.rmi.registry.Registry;
 import java.rmi.server.UnicastRemoteObject;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -474,6 +478,240 @@ public class MasterRmiServicesTest {
     }
 
     @Test
+    void testContestWindowLifecycleAndSubmissionEnforcement() throws Exception {
+        long tag = System.nanoTime();
+        ContestantDTO user = contestantDAO.createContestant("win_user_" + tag, "pass123", "Window User");
+        RecordingClientCallback callback = new RecordingClientCallback();
+
+        // 1. Default state is RUNNING with unlimited remaining time (-1)
+        ContestStateDTO initialState = submissionService.getContestState();
+        assertEquals("RUNNING", initialState.getStatus());
+        assertEquals(-1L, initialState.getRemainingMs());
+        assertFalse(initialState.isSubmissionsLocked());
+        assertTrue(initialState.isSubmissionAllowedAt(initialState.getServerTimeMs()));
+        assertFalse(submissionService.getAllProblems().isEmpty());
+
+        // 2. NOT_STARTED hides problems and rejects submissions
+        long futureStart = System.currentTimeMillis() + 120_000L;
+        ContestStateDTO notStarted = submissionService.setContestWindow("Kỳ Thi Tương Lai", futureStart, futureStart + 3_600_000L, false);
+        assertEquals("NOT_STARTED", notStarted.getStatus());
+        assertTrue(notStarted.getRemainingMs() > 0);
+        assertFalse(notStarted.isSubmissionAllowedAt(notStarted.getServerTimeMs()));
+        assertTrue(submissionService.getAllProblems().isEmpty(), "Problems must not leak before contest starts");
+        assertNull(submissionService.getProblemById(1), "getProblemById must return null before contest starts");
+
+        RemoteException notStartedEx = assertThrows(RemoteException.class, () -> submissionService.submitSolution(
+                new SubmissionDTO(null, user.getId(), user.getUsername(), 1, "TWO_SUM", Language.JAVA, "class Main {}"),
+                callback));
+        assertTrue(notStartedEx.getMessage().contains("Chưa đến giờ"));
+        assertEquals(0, dispatcher.getQueueSize());
+
+        // 3. startContestForMinutes starts immediately and allows submissions
+        ContestStateDTO running = submissionService.startContestForMinutes(30, "Kỳ Thi Chính Thức");
+        assertEquals("RUNNING", running.getStatus());
+        assertEquals("Kỳ Thi Chính Thức", running.getContestTitle());
+        assertFalse(running.isSubmissionsLocked());
+        assertTrue(running.getRemainingMs() > 0 && running.getRemainingMs() <= 30 * 60_000L);
+        assertFalse(submissionService.getAllProblems().isEmpty());
+        assertNotNull(submissionService.getProblemById(1));
+
+        SubmissionDTO accepted = submissionService.submitSolution(
+                new SubmissionDTO(null, user.getId(), user.getUsername(), 1, "TWO_SUM", Language.JAVA, "class Main {}"),
+                callback);
+        assertNotNull(accepted.getId());
+
+        // 4. endContestNow locks and ends the contest, rejecting further submissions
+        ContestStateDTO ended = submissionService.endContestNow();
+        assertEquals("ENDED", ended.getStatus());
+        assertTrue(ended.isSubmissionsLocked());
+        assertEquals(0L, ended.getRemainingMs());
+        assertFalse(ended.isSubmissionAllowedAt(System.currentTimeMillis()));
+
+        RemoteException lockedEx = assertThrows(RemoteException.class, () -> submissionService.submitSolution(
+                new SubmissionDTO(null, user.getId(), user.getUsername(), 1, "TWO_SUM", Language.JAVA, "class Main {}"),
+                callback));
+        assertTrue(lockedEx.getMessage().contains("khóa nộp bài"));
+
+        // 5. extendContestMinutes unlocks and extends end time from now
+        ContestStateDTO extended = submissionService.extendContestMinutes(15);
+        assertEquals("RUNNING", extended.getStatus());
+        assertFalse(extended.isSubmissionsLocked());
+        assertTrue(extended.getRemainingMs() > 14 * 60_000L);
+        assertNotNull(submissionService.submitSolution(
+                new SubmissionDTO(null, user.getId(), user.getUsername(), 1, "TWO_SUM", Language.JAVA, "class Main {}"),
+                callback).getId());
+
+        // 6. Expired contestEndTime with locked=false also transitions to ENDED and blocks submissions
+        long pastEnd = System.currentTimeMillis() - 1_000L;
+        ContestStateDTO expired = submissionService.setContestWindow("Kỳ Thi Hết Giờ", null, pastEnd, false);
+        assertEquals("ENDED", expired.getStatus());
+        assertEquals(0L, expired.getRemainingMs());
+        assertFalse(expired.isSubmissionAllowedAt(System.currentTimeMillis()));
+        RemoteException expiredEx = assertThrows(RemoteException.class, () -> submissionService.submitSolution(
+                new SubmissionDTO(null, user.getId(), user.getUsername(), 1, "TWO_SUM", Language.JAVA, "class Main {}"),
+                callback));
+        assertTrue(expiredEx.getMessage().contains("hết thời gian"));
+    }
+
+    @Test
+    void testPerProblemScheduleVisibilityAndSubmissionEnforcement() throws Exception {
+        long tag = System.nanoTime();
+        ContestantDTO user = contestantDAO.createContestant("sched_user_" + tag, "pass123", "Schedule User");
+        RecordingClientCallback callback = new RecordingClientCallback();
+        long now = System.currentTimeMillis();
+
+        ProblemDTO upcomingProb = problemDAO.saveProblem(new ProblemDTO(
+                null, "SCHED_UPC_" + tag, "Upcoming Prob", "Desc", 1000, 256, now + 120_000L, now + 240_000L));
+        ProblemDTO closedProb = problemDAO.saveProblem(new ProblemDTO(
+                null, "SCHED_CLS_" + tag, "Closed Prob", "Desc", 1000, 256, now - 240_000L, now - 1_000L));
+        ProblemDTO openProb = problemDAO.saveProblem(new ProblemDTO(
+                null, "SCHED_OPN_" + tag, "Open Prob", "Desc", 1000, 256, now - 60_000L, now + 120_000L));
+
+        // Upcoming problem is hidden from getAllProblems and getProblemById, and blocks submission
+        List<ProblemDTO> visibleProblems = submissionService.getAllProblems();
+        assertFalse(visibleProblems.stream().anyMatch(p -> upcomingProb.getId().equals(p.getId())));
+        assertTrue(visibleProblems.stream().anyMatch(p -> closedProb.getId().equals(p.getId())),
+                "Closed problem should stay visible in contestant list");
+        assertTrue(visibleProblems.stream().anyMatch(p -> openProb.getId().equals(p.getId())));
+
+        assertNull(submissionService.getProblemById(upcomingProb.getId()));
+        assertNotNull(submissionService.getProblemById(closedProb.getId()));
+        assertNotNull(submissionService.getProblemById(openProb.getId()));
+
+        RemoteException upcEx = assertThrows(RemoteException.class, () -> submissionService.submitSolution(
+                new SubmissionDTO(null, user.getId(), user.getUsername(), upcomingProb.getId(), upcomingProb.getCode(), Language.JAVA, "class Main {}"),
+                callback));
+        assertTrue(upcEx.getMessage().contains("Chưa đến giờ mở đề"));
+
+        RemoteException clsEx = assertThrows(RemoteException.class, () -> submissionService.submitSolution(
+                new SubmissionDTO(null, user.getId(), user.getUsername(), closedProb.getId(), closedProb.getCode(), Language.JAVA, "class Main {}"),
+                callback));
+        assertTrue(clsEx.getMessage().contains("Đã hết thời gian nộp bài cho đề"));
+
+        SubmissionDTO okSub = submissionService.submitSolution(
+                new SubmissionDTO(null, user.getId(), user.getUsername(), openProb.getId(), openProb.getCode(), Language.JAVA, "class Main {}"),
+                callback);
+        assertNotNull(okSub.getId());
+    }
+
+    @Test
+    void testBroadcastProblemsAndContestStateDeliversAndCleansDeadStubs() throws Exception {
+        long tag = System.nanoTime();
+        ContestantDTO healthyUser = contestantDAO.createContestant("sync_ok_" + tag, "pass123", "Sync OK");
+        ContestantDTO deadUser = contestantDAO.createContestant("sync_dead_" + tag, "pass123", "Sync Dead");
+
+        RecordingClientCallback healthyCb = new RecordingClientCallback();
+        DeadClientCallback deadCb = new DeadClientCallback();
+
+        List<NetworkPacketLogDTO> packets = new CopyOnWriteArrayList<>();
+        submissionService.setMonitorListener(new ClusterMonitorListener() {
+            @Override public void onWorkerMetricsReceived(WorkerMetricsDTO metrics) {}
+            @Override public void onWorkerTimeout(String workerId) {}
+            @Override public void onPacketLogged(NetworkPacketLogDTO packetLog) {
+                packets.add(packetLog);
+            }
+        });
+
+        submissionService.registerCallback(healthyUser.getId(), healthyCb);
+        submissionService.registerCallback(deadUser.getId(), deadCb);
+
+        submissionService.startContestForMinutes(45, "Sync Contest");
+        int notified = submissionService.broadcastProblemsAndContestState();
+
+        assertEquals(1, notified);
+        assertEquals(1, healthyCb.contestStateUpdates.size());
+        assertEquals("Sync Contest", healthyCb.contestStateUpdates.get(0).getContestTitle());
+        assertEquals("RUNNING", healthyCb.contestStateUpdates.get(0).getStatus());
+        assertEquals(1, healthyCb.problemListUpdates.size());
+        assertFalse(healthyCb.problemListUpdates.get(0).isEmpty());
+
+        assertNull(submissionService.getClientCallback(deadUser.getId()),
+                "Dead stub must be evicted during broadcastProblemsAndContestState");
+        assertSame(healthyCb, submissionService.getClientCallback(healthyUser.getId()));
+        assertTrue(packets.stream().anyMatch(p -> "RMI-CALLBACK".equals(p.getProtocol())
+                && p.getSummary().startsWith("onContestStateUpdated(")));
+        assertTrue(packets.stream().anyMatch(p -> "RMI-CALLBACK".equals(p.getProtocol())
+                && p.getSummary().startsWith("onProblemsUpdated(")));
+    }
+
+    @Test
+    void testMasterBackendControllerContestControlAndAutoBroadcastOnMutations() throws Exception {
+        int rmiPort;
+        try (ServerSocket ss = new ServerSocket(0)) {
+            rmiPort = ss.getLocalPort();
+        }
+        MasterBackendController controller = new MasterBackendController();
+        List<ContestStateDTO> uiContestStates = new CopyOnWriteArrayList<>();
+        MasterUiListener uiListener = new MasterUiListener() {
+            @Override public void onSubmissionQueued(SubmissionDTO submission) {}
+            @Override public void onSubmissionDispatched(int submissionId, String workerId) {}
+            @Override public void onTestProgressUpdate(JudgeResultDTO result) {}
+            @Override public void onSubmissionCompleted(SubmissionDTO submission) {}
+            @Override public void onContestantUpdated(ContestantDTO contestant) {}
+            @Override public void onContestStateChanged(ContestStateDTO state) {
+                uiContestStates.add(state);
+            }
+            @Override public void onServerLog(String message) {}
+        };
+
+        // Pre-start contest configuration must be preserved upon startServer
+        controller.setContestWindow("Preconfigured Contest", null, System.currentTimeMillis() + 600_000L, false);
+        assertEquals("Preconfigured Contest", controller.getContestState().getContestTitle());
+
+        RecordingClientCallback clientCb = new RecordingClientCallback();
+        IClientCallbackService exportedClientCb = (IClientCallbackService) UnicastRemoteObject.exportObject(clientCb, 0);
+
+        try {
+            controller.startServer(rmiPort, uiListener, null);
+            assertEquals("Preconfigured Contest", controller.getContestState().getContestTitle());
+            assertFalse(uiContestStates.isEmpty());
+
+            Registry registry = LocateRegistry.getRegistry("127.0.0.1", rmiPort);
+            com.vku.pulseoj.common.rmi.IMasterSubmissionService rmiStub =
+                    (com.vku.pulseoj.common.rmi.IMasterSubmissionService) registry.lookup(
+                            com.vku.pulseoj.common.rmi.IMasterSubmissionService.SERVICE_NAME);
+
+            long tag = System.nanoTime();
+            ContestantDTO user = controller.createContestant("ctrl_user_" + tag, "pass123", "Controller User");
+            rmiStub.registerCallback(user.getId(), exportedClientCb);
+
+            // Contest mutations broadcast immediately and notify MasterUiListener
+            controller.startContestForMinutes(20, "Live Contest");
+            controller.extendContestMinutes(10);
+            assertEquals(2, clientCb.contestStateUpdates.size());
+            assertEquals("Live Contest", clientCb.contestStateUpdates.get(0).getContestTitle());
+
+            // Problem and test case mutations auto-broadcast updated problems/state
+            ProblemDTO savedProb = controller.saveProblem(new ProblemDTO(
+                    null, "CTRL_" + tag, "Controller Problem", "Desc", 1000, 256));
+            savedProb.setTitle("Controller Problem Updated");
+            controller.updateProblem(savedProb);
+            TestCaseDTO tc = controller.addTestCase(new TestCaseDTO(null, savedProb.getId(), 1, "1", "1", true));
+            tc.setExpectedOutput("2");
+            controller.updateTestCase(tc);
+            assertTrue(controller.deleteTestCase(tc.getId()));
+            assertTrue(controller.deleteProblem(savedProb.getId()));
+
+            // 2 contest mutations + 6 problem/test mutations = 8 broadcasts
+            assertEquals(8, clientCb.problemListUpdates.size());
+            assertEquals(8, clientCb.contestStateUpdates.size());
+
+            ContestStateDTO ended = controller.endContestNow();
+            assertEquals("ENDED", ended.getStatus());
+            assertTrue(ended.isSubmissionsLocked());
+            assertEquals(9, clientCb.contestStateUpdates.size());
+        } finally {
+            try {
+                UnicastRemoteObject.unexportObject(clientCb, true);
+            } catch (Exception ignored) {
+            }
+            controller.stopServer();
+            System.setProperty("PULSE_OFFLINE_MOCK_DB", "true");
+            NeonDataSourceConfig.init();
+        }
+    }
+
+    @Test
     void testDispatcherMetricsAndMissingProblemGuard() throws Exception {
         DummyWorker workerLowRam = new DummyWorker();
         DummyWorker workerHighRam = new DummyWorker();
@@ -534,6 +772,8 @@ public class MasterRmiServicesTest {
         final List<JudgeResultDTO> progressUpdates = new CopyOnWriteArrayList<>();
         final List<SubmissionDTO> finalVerdicts = new CopyOnWriteArrayList<>();
         final List<List<ScoreboardRowDTO>> scoreboardUpdates = new CopyOnWriteArrayList<>();
+        final List<List<ProblemDTO>> problemListUpdates = new CopyOnWriteArrayList<>();
+        final List<ContestStateDTO> contestStateUpdates = new CopyOnWriteArrayList<>();
         final List<String> broadcasts = new CopyOnWriteArrayList<>();
 
         @Override
@@ -549,6 +789,16 @@ public class MasterRmiServicesTest {
         @Override
         public void onScoreboardUpdated(List<ScoreboardRowDTO> scoreboard) {
             scoreboardUpdates.add(scoreboard);
+        }
+
+        @Override
+        public void onProblemsUpdated(List<ProblemDTO> problems) {
+            problemListUpdates.add(problems);
+        }
+
+        @Override
+        public void onContestStateUpdated(ContestStateDTO contestState) {
+            contestStateUpdates.add(contestState);
         }
 
         @Override
@@ -571,6 +821,16 @@ public class MasterRmiServicesTest {
         @Override
         public void onScoreboardUpdated(List<ScoreboardRowDTO> scoreboard) throws RemoteException {
             throw new RemoteException("Simulated dead callback onScoreboardUpdated");
+        }
+
+        @Override
+        public void onProblemsUpdated(List<ProblemDTO> problems) throws RemoteException {
+            throw new RemoteException("Simulated dead callback onProblemsUpdated");
+        }
+
+        @Override
+        public void onContestStateUpdated(ContestStateDTO contestState) throws RemoteException {
+            throw new RemoteException("Simulated dead callback onContestStateUpdated");
         }
 
         @Override

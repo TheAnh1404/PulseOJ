@@ -7,6 +7,7 @@ import com.vku.pulseoj.backend.db.SubmissionDAO;
 import com.vku.pulseoj.backend.discovery.ClusterMonitorListener;
 import com.vku.pulseoj.backend.discovery.UdpDiscoveryServer;
 import com.vku.pulseoj.backend.discovery.UdpHeartbeatWatchdog;
+import com.vku.pulseoj.common.dto.ContestStateDTO;
 import com.vku.pulseoj.common.dto.ContestantDTO;
 import com.vku.pulseoj.common.dto.ProblemDTO;
 import com.vku.pulseoj.common.dto.ScoreboardRowDTO;
@@ -41,6 +42,15 @@ public class MasterBackendController {
     private volatile MasterClusterServiceImpl masterClusterService;
     private volatile UdpDiscoveryServer discoveryServer;
     private volatile UdpHeartbeatWatchdog heartbeatWatchdog;
+    private volatile MasterUiListener uiListener;
+
+    private final Object contestConfigLock = new Object();
+    private volatile String contestTitle = "Kỳ Thi Lập Trình PulseOJ";
+    private volatile long contestStartTimeFallback = System.currentTimeMillis();
+    private volatile Long scheduledStartTime = null;
+    private volatile Long contestEndTime = null;
+    private volatile boolean submissionsLocked = false;
+    private volatile boolean contestWindowConfigured = false;
 
     private Registry rmiRegistry;
     private volatile String serverIp;
@@ -62,6 +72,7 @@ public class MasterBackendController {
 
         this.rmiPort = port;
         this.serverIp = NetworkUtils.configureRmiHostname();
+        this.uiListener = uiListener;
 
         try {
             // 1. Start Dispatcher
@@ -72,6 +83,12 @@ public class MasterBackendController {
             // 2. Export RMI Services
             masterSubmissionService = new MasterSubmissionServiceImpl(contestantDAO, problemDAO, submissionDAO, dispatcher);
             masterSubmissionService.setMonitorListener(monitorListener);
+            synchronized (contestConfigLock) {
+                if (contestWindowConfigured) {
+                    masterSubmissionService.setContestWindow(
+                            contestTitle, scheduledStartTime, contestEndTime, submissionsLocked);
+                }
+            }
             masterClusterService = new MasterClusterServiceImpl(dispatcher, submissionDAO, masterSubmissionService);
             masterClusterService.setUiListener(uiListener);
             masterClusterService.setMonitorListener(monitorListener);
@@ -101,6 +118,7 @@ public class MasterBackendController {
             isRunning = true;
             if (uiListener != null) {
                 uiListener.onServerLog("Master Server running on IP: " + serverIp + " (RMI: " + rmiPort + ")");
+                uiListener.onContestStateChanged(getContestState());
             }
         } catch (Exception e) {
             logger.error("Master Server startup failed; rolling back partially started components: {}", e.getMessage(), e);
@@ -145,6 +163,7 @@ public class MasterBackendController {
             }
             masterClusterService = null;
         }
+        this.uiListener = null;
     }
 
     public synchronized void stopServer() {
@@ -197,27 +216,225 @@ public class MasterBackendController {
     }
 
     public ProblemDTO saveProblem(ProblemDTO problem) throws Exception {
-        return problemDAO.saveProblem(problem);
+        ProblemDTO saved = problemDAO.saveProblem(problem);
+        broadcastProblemsAndContestState();
+        return saved;
     }
 
     public ProblemDTO updateProblem(ProblemDTO problem) throws Exception {
-        return problemDAO.updateProblem(problem);
+        ProblemDTO updated = problemDAO.updateProblem(problem);
+        broadcastProblemsAndContestState();
+        return updated;
     }
 
     public boolean deleteProblem(int problemId) throws Exception {
-        return problemDAO.deleteProblem(problemId);
+        boolean deleted = problemDAO.deleteProblem(problemId);
+        if (deleted) {
+            broadcastProblemsAndContestState();
+        }
+        return deleted;
     }
 
     public TestCaseDTO addTestCase(TestCaseDTO testCase) throws Exception {
-        return problemDAO.addTestCase(testCase);
+        TestCaseDTO added = problemDAO.addTestCase(testCase);
+        broadcastProblemsAndContestState();
+        return added;
     }
 
     public TestCaseDTO updateTestCase(TestCaseDTO testCase) throws Exception {
-        return problemDAO.updateTestCase(testCase);
+        TestCaseDTO updated = problemDAO.updateTestCase(testCase);
+        broadcastProblemsAndContestState();
+        return updated;
     }
 
     public boolean deleteTestCase(int testCaseId) throws Exception {
-        return problemDAO.deleteTestCase(testCaseId);
+        boolean deleted = problemDAO.deleteTestCase(testCaseId);
+        if (deleted) {
+            broadcastProblemsAndContestState();
+        }
+        return deleted;
+    }
+
+    public ContestStateDTO getContestState() {
+        MasterSubmissionServiceImpl service = this.masterSubmissionService;
+        if (service != null) {
+            try {
+                return service.getContestState();
+            } catch (Exception e) {
+                logger.error("Failed to fetch contest state: {}", e.getMessage());
+            }
+        }
+        return buildFallbackContestState(System.currentTimeMillis());
+    }
+
+    public ContestStateDTO startContestForMinutes(int durationMinutes, String title) {
+        if (durationMinutes <= 0) {
+            throw new IllegalArgumentException("durationMinutes must be positive");
+        }
+        ContestStateDTO state;
+        synchronized (contestConfigLock) {
+            MasterSubmissionServiceImpl service = this.masterSubmissionService;
+            if (service != null) {
+                state = service.startContestForMinutes(durationMinutes, title);
+                syncFallbackFromState(state, state.getContestStartTimeMs());
+            } else {
+                long now = System.currentTimeMillis();
+                if (title != null && !title.isBlank()) {
+                    this.contestTitle = title.trim();
+                }
+                this.contestStartTimeFallback = now;
+                this.scheduledStartTime = now;
+                this.contestEndTime = now + durationMinutes * 60_000L;
+                this.submissionsLocked = false;
+                this.contestWindowConfigured = true;
+                state = buildFallbackContestState(now);
+            }
+        }
+        notifyContestStateChanged(state);
+        broadcastProblemsAndContestState();
+        return state;
+    }
+
+    public ContestStateDTO setContestWindow(String title, Long startMs, Long endMs, boolean locked) {
+        ContestStateDTO state;
+        synchronized (contestConfigLock) {
+            MasterSubmissionServiceImpl service = this.masterSubmissionService;
+            if (service != null) {
+                state = service.setContestWindow(title, startMs, endMs, locked);
+                syncFallbackFromState(state, startMs);
+            } else {
+                long now = System.currentTimeMillis();
+                if (title != null && !title.isBlank()) {
+                    this.contestTitle = title.trim();
+                }
+                this.scheduledStartTime = startMs;
+                if (startMs != null) {
+                    this.contestStartTimeFallback = startMs;
+                } else if (this.contestStartTimeFallback > now) {
+                    this.contestStartTimeFallback = now;
+                }
+                this.contestEndTime = endMs;
+                this.submissionsLocked = locked;
+                this.contestWindowConfigured = true;
+                state = buildFallbackContestState(now);
+            }
+        }
+        notifyContestStateChanged(state);
+        broadcastProblemsAndContestState();
+        return state;
+    }
+
+    public ContestStateDTO extendContestMinutes(int extraMinutes) {
+        if (extraMinutes <= 0) {
+            throw new IllegalArgumentException("extraMinutes must be positive");
+        }
+        ContestStateDTO state;
+        synchronized (contestConfigLock) {
+            MasterSubmissionServiceImpl service = this.masterSubmissionService;
+            if (service != null) {
+                state = service.extendContestMinutes(extraMinutes);
+                this.contestEndTime = state.getContestEndTimeMs();
+                this.submissionsLocked = state.isSubmissionsLocked();
+                this.contestWindowConfigured = true;
+            } else {
+                long now = System.currentTimeMillis();
+                long base = (this.contestEndTime != null && this.contestEndTime > now)
+                        ? this.contestEndTime
+                        : now;
+                this.contestEndTime = base + extraMinutes * 60_000L;
+                this.submissionsLocked = false;
+                this.contestWindowConfigured = true;
+                state = buildFallbackContestState(now);
+            }
+        }
+        notifyContestStateChanged(state);
+        broadcastProblemsAndContestState();
+        return state;
+    }
+
+    public ContestStateDTO endContestNow() {
+        ContestStateDTO state;
+        synchronized (contestConfigLock) {
+            MasterSubmissionServiceImpl service = this.masterSubmissionService;
+            if (service != null) {
+                state = service.endContestNow();
+                syncFallbackFromState(state, this.scheduledStartTime != null && this.scheduledStartTime > state.getServerTimeMs()
+                        ? state.getServerTimeMs()
+                        : this.scheduledStartTime);
+            } else {
+                long now = System.currentTimeMillis();
+                if (this.scheduledStartTime != null && this.scheduledStartTime > now) {
+                    this.scheduledStartTime = now;
+                }
+                this.contestEndTime = now;
+                this.submissionsLocked = true;
+                this.contestWindowConfigured = true;
+                state = buildFallbackContestState(now);
+            }
+        }
+        notifyContestStateChanged(state);
+        broadcastProblemsAndContestState();
+        return state;
+    }
+
+    public int broadcastProblemsAndContestState() {
+        MasterSubmissionServiceImpl service = this.masterSubmissionService;
+        if (service == null) {
+            return 0;
+        }
+        return service.broadcastProblemsAndContestState();
+    }
+
+    private void syncFallbackFromState(ContestStateDTO state, Long configuredScheduledStart) {
+        if (state == null) {
+            return;
+        }
+        this.contestTitle = state.getContestTitle();
+        if (state.getContestStartTimeMs() != null) {
+            this.contestStartTimeFallback = state.getContestStartTimeMs();
+        }
+        this.scheduledStartTime = configuredScheduledStart;
+        this.contestEndTime = state.getContestEndTimeMs();
+        this.submissionsLocked = state.isSubmissionsLocked();
+        this.contestWindowConfigured = true;
+    }
+
+    private ContestStateDTO buildFallbackContestState(long now) {
+        synchronized (contestConfigLock) {
+            String status;
+            long remainingMs;
+            if (scheduledStartTime != null && now < scheduledStartTime) {
+                status = "NOT_STARTED";
+                remainingMs = Math.max(0L, scheduledStartTime - now);
+            } else if (submissionsLocked || (contestEndTime != null && now >= contestEndTime)) {
+                status = "ENDED";
+                remainingMs = 0L;
+            } else {
+                status = "RUNNING";
+                remainingMs = contestEndTime != null ? Math.max(0L, contestEndTime - now) : -1L;
+            }
+            Long dtoStartTime = scheduledStartTime != null ? scheduledStartTime : contestStartTimeFallback;
+            return new ContestStateDTO(
+                    contestTitle,
+                    now,
+                    dtoStartTime,
+                    contestEndTime,
+                    submissionsLocked,
+                    status,
+                    remainingMs
+            );
+        }
+    }
+
+    private void notifyContestStateChanged(ContestStateDTO state) {
+        MasterUiListener listener = this.uiListener;
+        if (listener != null && state != null) {
+            try {
+                listener.onContestStateChanged(state);
+            } catch (Exception e) {
+                logger.debug("Error notifying MasterUiListener of contest state change: {}", e.getMessage());
+            }
+        }
     }
 
     public int broadcastSystemAnnouncement(String message) {
