@@ -12,8 +12,11 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -114,6 +117,46 @@ public class ProblemDAO {
             logger.error("Error retrieving problems from DB: {}", e.getMessage());
         }
         return list;
+    }
+
+    /**
+     * Returns the earliest schedule boundary timestamp strictly greater than {@code nowMs}
+     * across {@code availableFrom} and {@code availableUntil} of all problems, or {@code null} if none exists.
+     */
+    public Long getNextScheduleBoundaryMs(long nowMs) {
+        Long earliest = null;
+        if (NeonDataSourceConfig.isMockMode()) {
+            synchronized (MOCK_LOCK) {
+                for (ProblemDTO p : MOCK_PROBLEMS.values()) {
+                    earliest = minFutureTimestamp(earliest, p.getAvailableFrom(), nowMs);
+                    earliest = minFutureTimestamp(earliest, p.getAvailableUntil(), nowMs);
+                }
+            }
+            return earliest;
+        }
+
+        String sql = "SELECT available_from, available_until FROM problems " +
+                     "WHERE available_from IS NOT NULL OR available_until IS NOT NULL";
+        try (Connection conn = NeonDataSourceConfig.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                Timestamp tsFrom = rs.getTimestamp("available_from");
+                Timestamp tsUntil = rs.getTimestamp("available_until");
+                earliest = minFutureTimestamp(earliest, tsFrom != null ? tsFrom.getTime() : null, nowMs);
+                earliest = minFutureTimestamp(earliest, tsUntil != null ? tsUntil.getTime() : null, nowMs);
+            }
+        } catch (SQLException e) {
+            logger.error("Error querying next schedule boundary: {}", e.getMessage());
+        }
+        return earliest;
+    }
+
+    private Long minFutureTimestamp(Long currentEarliest, Long candidateMs, long nowMs) {
+        if (candidateMs == null || candidateMs <= nowMs) {
+            return currentEarliest;
+        }
+        return (currentEarliest == null || candidateMs < currentEarliest) ? candidateMs : currentEarliest;
     }
 
     /**
@@ -513,6 +556,120 @@ public class ProblemDAO {
             throw e;
         }
         throw new SQLException("Failed to insert test case");
+    }
+
+    /**
+     * Inserts a batch of test cases for a problem atomically in PostgreSQL or Mock stores.
+     */
+    public List<TestCaseDTO> addTestCasesBatch(int problemId, List<TestCaseDTO> testCases) throws Exception {
+        if (problemId <= 0) {
+            throw new IllegalArgumentException("problemId must be positive");
+        }
+        if (testCases == null) {
+            throw new IllegalArgumentException("testCases must not be null");
+        }
+        if (testCases.isEmpty()) {
+            return List.of();
+        }
+        for (TestCaseDTO tc : testCases) {
+            if (tc == null) {
+                throw new IllegalArgumentException("testCases must not contain null entries");
+            }
+        }
+
+        if (NeonDataSourceConfig.isMockMode()) {
+            synchronized (MOCK_LOCK) {
+                if (!MOCK_PROBLEMS.containsKey(problemId)) {
+                    throw new IllegalStateException("Problem not found with id: " + problemId);
+                }
+                Set<Integer> batchOrders = new HashSet<>();
+                for (TestCaseDTO tc : testCases) {
+                    if (!batchOrders.add(tc.getTestOrder())) {
+                        throw new IllegalStateException(
+                                "Test order already exists for problem " + problemId + ": " + tc.getTestOrder());
+                    }
+                    ensureUniqueMockTestOrder(problemId, tc.getTestOrder(), null);
+                }
+
+                List<TestCaseDTO> storedList = MOCK_TEST_CASES.computeIfAbsent(problemId, k -> new ArrayList<>());
+                List<TestCaseDTO> persisted = new ArrayList<>(testCases.size());
+                for (TestCaseDTO tc : testCases) {
+                    int id = TEST_CASE_ID_GEN.incrementAndGet();
+                    String safeInput = tc.getInputData() != null ? tc.getInputData() : "";
+                    String safeOutput = tc.getExpectedOutput() != null ? tc.getExpectedOutput() : "";
+                    tc.setId(id);
+                    tc.setProblemId(problemId);
+                    tc.setInputData(safeInput);
+                    tc.setExpectedOutput(safeOutput);
+                    storedList.add(shallowCopyTestCase(tc));
+                    persisted.add(shallowCopyTestCase(tc));
+                }
+                storedList.sort(Comparator.comparingInt(TestCaseDTO::getTestOrder));
+                return persisted;
+            }
+        }
+
+        String sql = "INSERT INTO test_cases (problem_id, test_order, input_data, expected_output, is_sample) " +
+                     "VALUES (?, ?, ?, ?, ?) RETURNING id";
+        try (Connection conn = NeonDataSourceConfig.getConnection()) {
+            boolean previousAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            List<TestCaseDTO> persisted = new ArrayList<>(testCases.size());
+            int currentTestOrder = 0;
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                for (TestCaseDTO tc : testCases) {
+                    currentTestOrder = tc.getTestOrder();
+                    String safeInput = tc.getInputData() != null ? tc.getInputData() : "";
+                    String safeOutput = tc.getExpectedOutput() != null ? tc.getExpectedOutput() : "";
+
+                    ps.setInt(1, problemId);
+                    ps.setInt(2, currentTestOrder);
+                    ps.setString(3, safeInput);
+                    ps.setString(4, safeOutput);
+                    ps.setBoolean(5, tc.isSample());
+
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next()) {
+                            throw new SQLException("Failed to insert test case in batch");
+                        }
+                        tc.setId(rs.getInt("id"));
+                        tc.setProblemId(problemId);
+                        tc.setInputData(safeInput);
+                        tc.setExpectedOutput(safeOutput);
+                        persisted.add(shallowCopyTestCase(tc));
+                    }
+                }
+                conn.commit();
+                return persisted;
+            } catch (SQLException ex) {
+                try {
+                    conn.rollback();
+                } catch (SQLException rollbackEx) {
+                    logger.error("Failed to rollback addTestCasesBatch for problem {}: {}", problemId, rollbackEx.getMessage());
+                }
+                if ("23505".equals(ex.getSQLState())) {
+                    throw new IllegalStateException(
+                            "Test order already exists for problem " + problemId + ": " + currentTestOrder, ex);
+                }
+                if ("23503".equals(ex.getSQLState())) {
+                    throw new IllegalStateException("Problem not found with id: " + problemId, ex);
+                }
+                throw ex;
+            } catch (Exception ex) {
+                try {
+                    conn.rollback();
+                } catch (SQLException rollbackEx) {
+                    logger.error("Failed to rollback addTestCasesBatch for problem {}: {}", problemId, rollbackEx.getMessage());
+                }
+                throw ex;
+            } finally {
+                try {
+                    conn.setAutoCommit(previousAutoCommit);
+                } catch (SQLException autoCommitEx) {
+                    logger.debug("Could not restore autoCommit: {}", autoCommitEx.getMessage());
+                }
+            }
+        }
     }
 
     /**

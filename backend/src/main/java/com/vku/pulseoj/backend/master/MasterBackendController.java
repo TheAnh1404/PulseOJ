@@ -7,12 +7,15 @@ import com.vku.pulseoj.backend.db.SubmissionDAO;
 import com.vku.pulseoj.backend.discovery.ClusterMonitorListener;
 import com.vku.pulseoj.backend.discovery.UdpDiscoveryServer;
 import com.vku.pulseoj.backend.discovery.UdpHeartbeatWatchdog;
+import com.vku.pulseoj.backend.worker.CodeSandboxExecutor;
 import com.vku.pulseoj.common.dto.ContestStateDTO;
 import com.vku.pulseoj.common.dto.ContestantDTO;
+import com.vku.pulseoj.common.dto.JudgeResultDTO;
 import com.vku.pulseoj.common.dto.ProblemDTO;
 import com.vku.pulseoj.common.dto.ScoreboardRowDTO;
 import com.vku.pulseoj.common.dto.SubmissionDTO;
 import com.vku.pulseoj.common.dto.TestCaseDTO;
+import com.vku.pulseoj.common.enums.Language;
 import com.vku.pulseoj.common.rmi.IMasterClusterService;
 import com.vku.pulseoj.common.rmi.IMasterSubmissionService;
 import com.vku.pulseoj.common.util.NetworkUtils;
@@ -23,6 +26,8 @@ import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
 import java.rmi.server.UnicastRemoteObject;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /**
  * [TV1] Master Server Backend Controller.
@@ -43,6 +48,7 @@ public class MasterBackendController {
     private volatile UdpDiscoveryServer discoveryServer;
     private volatile UdpHeartbeatWatchdog heartbeatWatchdog;
     private volatile MasterUiListener uiListener;
+    private final AtomicReference<CodeSandboxExecutor> activeDryRunExecutor = new AtomicReference<>();
 
     private final Object contestConfigLock = new Object();
     private volatile String contestTitle = "Kỳ Thi Lập Trình PulseOJ";
@@ -239,6 +245,18 @@ public class MasterBackendController {
         TestCaseDTO added = problemDAO.addTestCase(testCase);
         broadcastProblemsAndContestState();
         return added;
+    }
+
+    public List<TestCaseDTO> addTestCasesBatch(int problemId, List<TestCaseDTO> testCases) throws Exception {
+        List<TestCaseDTO> added = problemDAO.addTestCasesBatch(problemId, testCases);
+        if (!added.isEmpty()) {
+            broadcastProblemsAndContestState();
+        }
+        return added;
+    }
+
+    public Long getNextProblemScheduleBoundaryMs(long nowMs) {
+        return problemDAO.getNextScheduleBoundaryMs(nowMs);
     }
 
     public TestCaseDTO updateTestCase(TestCaseDTO testCase) throws Exception {
@@ -456,6 +474,50 @@ public class MasterBackendController {
         SubmissionDTO saved = submissionDAO.saveSubmission(submission);
         dispatcher.enqueueSubmission(saved);
         return saved;
+    }
+
+    /**
+     * Runs an author dry-run verification against the given test cases in an isolated sandbox
+     * without persisting to SubmissionDAO or touching SubmissionDispatcher.
+     */
+    public SubmissionDTO verifyProblemWithSolution(ProblemDTO problem,
+                                                   List<TestCaseDTO> testCases,
+                                                   Language language,
+                                                   String sourceCode,
+                                                   Consumer<JudgeResultDTO> onTestProgress) {
+        CodeSandboxExecutor executor = new CodeSandboxExecutor("Author-DryRun");
+        CodeSandboxExecutor previous = activeDryRunExecutor.getAndSet(executor);
+        if (previous != null) {
+            previous.abort();
+        }
+
+        int problemId = (problem != null && problem.getId() != null) ? problem.getId() : 0;
+        String problemCode = (problem != null && problem.getCode() != null) ? problem.getCode() : "DRY_RUN";
+        SubmissionDTO dryRunSub = new SubmissionDTO(
+                0,
+                0,
+                "author",
+                problemId,
+                problemCode,
+                language,
+                sourceCode
+        );
+
+        try {
+            return executor.executeSubmission(dryRunSub, problem, testCases, onTestProgress);
+        } finally {
+            activeDryRunExecutor.compareAndSet(executor, null);
+        }
+    }
+
+    /**
+     * Aborts the active author dry-run verification process, if one is running.
+     */
+    public void abortAuthorVerification() {
+        CodeSandboxExecutor active = activeDryRunExecutor.getAndSet(null);
+        if (active != null) {
+            active.abort();
+        }
     }
 
     public SubmissionDTO getSubmissionById(int submissionId) {

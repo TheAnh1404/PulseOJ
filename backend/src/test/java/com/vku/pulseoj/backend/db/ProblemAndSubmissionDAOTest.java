@@ -318,4 +318,90 @@ public class ProblemAndSubmissionDAOTest {
         ProblemDTO openFromAvailable = available.stream().filter(p -> p.getId() == openId).findFirst().orElseThrow();
         assertEquals(1, openFromAvailable.getTestCases().size(), "getAvailableProblems must include sample test cases only");
     }
+
+    @Test
+    void addTestCasesBatchInsertsSortedAndRejectsDuplicates() throws Exception {
+        ProblemDTO prob = problemDAO.saveProblem(new ProblemDTO(null, uniqueCode("batch"), "Batch Prob", "Desc", 1000, 256));
+
+        List<TestCaseDTO> batch = List.of(
+                new TestCaseDTO(null, null, 3, "10 20", "30", false),
+                new TestCaseDTO(null, null, 1, "1 2", "3", true),
+                new TestCaseDTO(null, null, 2, null, null, false)
+        );
+        List<TestCaseDTO> persisted = problemDAO.addTestCasesBatch(prob.getId(), batch);
+        assertEquals(3, persisted.size());
+        for (TestCaseDTO tc : persisted) {
+            assertNotNull(tc.getId());
+            assertEquals(prob.getId(), tc.getProblemId());
+        }
+
+        List<TestCaseDTO> storedAll = problemDAO.getTestCasesForProblem(prob.getId(), true);
+        assertEquals(3, storedAll.size());
+        assertEquals(1, storedAll.get(0).getTestOrder());
+        assertEquals(2, storedAll.get(1).getTestOrder());
+        assertEquals("", storedAll.get(1).getInputData());
+        assertEquals("", storedAll.get(1).getExpectedOutput());
+        assertEquals(3, storedAll.get(2).getTestOrder());
+
+        List<TestCaseDTO> storedSample = problemDAO.getTestCasesForProblem(prob.getId(), false);
+        assertEquals(1, storedSample.size());
+        assertEquals(1, storedSample.get(0).getTestOrder());
+
+        // Duplicate against existing test_order rolls back / adds nothing
+        List<TestCaseDTO> collidingBatch = List.of(
+                new TestCaseDTO(null, prob.getId(), 4, "4", "4", false),
+                new TestCaseDTO(null, prob.getId(), 2, "dup", "dup", false)
+        );
+        assertThrows(IllegalStateException.class, () -> problemDAO.addTestCasesBatch(prob.getId(), collidingBatch));
+        assertEquals(3, problemDAO.getTestCasesForProblem(prob.getId(), true).size());
+
+        // Duplicate within batch itself adds nothing
+        List<TestCaseDTO> internalDupBatch = List.of(
+                new TestCaseDTO(null, prob.getId(), 5, "5", "5", false),
+                new TestCaseDTO(null, prob.getId(), 5, "5b", "5b", false)
+        );
+        assertThrows(IllegalStateException.class, () -> problemDAO.addTestCasesBatch(prob.getId(), internalDupBatch));
+        assertEquals(3, problemDAO.getTestCasesForProblem(prob.getId(), true).size());
+
+        // Invalid args rejected
+        assertThrows(IllegalArgumentException.class, () -> problemDAO.addTestCasesBatch(0, List.of()));
+        assertThrows(IllegalArgumentException.class, () -> problemDAO.addTestCasesBatch(prob.getId(), null));
+    }
+
+    @Test
+    void addTestCasesBatchEmptyListReturnsEmptyAndPreservesExisting() throws Exception {
+        ProblemDTO prob = problemDAO.saveProblem(new ProblemDTO(null, uniqueCode("emptyb"), "Empty Batch", "Desc", 1000, 256));
+        problemDAO.addTestCase(new TestCaseDTO(null, prob.getId(), 1, "1", "1", true));
+
+        List<TestCaseDTO> result = problemDAO.addTestCasesBatch(prob.getId(), List.of());
+        assertTrue(result.isEmpty());
+        assertEquals(1, problemDAO.getTestCasesForProblem(prob.getId(), true).size());
+    }
+
+    @Test
+    void getNextScheduleBoundaryMsReturnsEarliestStrictlyFutureTimestamp() throws Exception {
+        long base = System.currentTimeMillis() + 10_000_000_000L;
+        assertNull(problemDAO.getNextScheduleBoundaryMs(base));
+
+        ProblemDTO p1 = problemDAO.saveProblem(new ProblemDTO(
+                null, uniqueCode("bnd1"), "Boundary 1", "Desc", 1000, 256,
+                base - 5_000L, base + 30_000L));
+        ProblemDTO p2 = problemDAO.saveProblem(new ProblemDTO(
+                null, uniqueCode("bnd2"), "Boundary 2", "Desc", 1000, 256,
+                base + 10_000L, base + 50_000L));
+        ProblemDTO p3 = problemDAO.saveProblem(new ProblemDTO(
+                null, uniqueCode("bnd3"), "Boundary 3", "Desc", 1000, 256,
+                base, null));
+
+        try {
+            assertEquals(base + 10_000L, problemDAO.getNextScheduleBoundaryMs(base));
+            assertEquals(base + 30_000L, problemDAO.getNextScheduleBoundaryMs(base + 10_000L));
+            assertEquals(base + 50_000L, problemDAO.getNextScheduleBoundaryMs(base + 30_000L));
+            assertNull(problemDAO.getNextScheduleBoundaryMs(base + 50_000L));
+        } finally {
+            problemDAO.deleteProblem(p1.getId());
+            problemDAO.deleteProblem(p2.getId());
+            problemDAO.deleteProblem(p3.getId());
+        }
+    }
 }
